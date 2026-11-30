@@ -2,12 +2,12 @@
 
 ## 0. 先说一次搞错的地方
 
-用户说「软件名字的话叫 w09 linux 吧」，我把它落到了**发行版**上：改 `/usr/lib/os-release`
+名称按「w09 linux」写进**发行版**字段：改 `/usr/lib/os-release`
 的 `NAME`/`PRETTY_NAME`/`LOGO`、`/etc/lsb-release`、往 hicolor 里装了系统图标，
 还打进了 `dby-w09-extra` 的 -3 版。
 
 他要的是**装在鸿蒙里的那个 App** —— 也就是上游 `svesnav/dby-w09-installer` 对应的那件事。
-判据其实早就在 `PARITY.md` 里写着「鸿蒙侧装机 App：svesnav ✅ / 我们 ❌」，我没去看这一行。
+判据其实早就在 `PARITY.md` 里写着「鸿蒙侧装机 App：svesnav ✅ / 我们 ❌」，这一行没有被读到。
 
 两个概念在这一步之前一直混着：
 
@@ -17,7 +17,7 @@
 | App 名 | 鸿蒙桌面上的图标文字、`applicationLabel` | 这次定的 **w09 Linux** |
 
 `dby-device-setup.sh` 第 18 行原本就写着「**不碰身份**：不建用户、不改 hostname」——
-这条边界是对的，错的是我把 `NAME` 当成了品牌位。
+这条边界是对的，问题出在把 `NAME` 当成品牌位。
 
 ## 1. App 的边界（不是暂定，是 DESIGN §19.4 定的）
 
@@ -251,7 +251,7 @@ logcat 里才有一行 `java.lang.Error: FileNotFoundException: …/cache/gpt-wo
 
 ### 7.7 第一次真正启动这张卡：三个洞，全是「写卡成功」看不见的
 
-Write #3 三条 ✓ 之后我以为完事了。实际**只验证了写卡，没验证启动**。真按电源键，
+Write #3 三条 ✓ 之后容易误判为完成。实际**只验证了写卡，没验证启动**。真按电源键，
 机器起来、WiFi 连上、`ping 192.168.1.X` 通、但 **22 端口一个包都不回**，全网扫
 1–1024 加十几个高位端口，**一个都没开**。
 
@@ -431,7 +431,7 @@ password=...
 
 难在：recovery 是 Android boot image（头 `ANDROID!`），我们的 U-Boot 被 gzip 压过
 （`out/u-boot.bin.gz`）塞在 kernel 段里 —— **直接扫字符串什么也扫不到**
-（`strings | grep -i "microSD card"` 在真机上零命中，我一开始就这么白试了一次）。
+（`strings | grep -i "microSD card"` 在真机上零命中，这条路径试过一次，无效）。
 
 算法：把前 4 MB 读出来，找 gzip 魔数 `1f 8b 08`（不解析 `ANDROID!` 头 —— v0–v4 四种布局不同，
 而 gzip 魔数只有一种含义），从那里 `GZIPInputStream`，在解压结果里找两个串：

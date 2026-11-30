@@ -10,7 +10,7 @@
 
 ## 一、现象与上一轮的错误结论
 
-用户：「我在终端唤醒不了虚拟键盘」。上一轮的定位是 **fcitx5 抢了 `org.freedesktop.IBus` 的名字**，
+现象：终端中无法唤醒虚拟键盘。上一轮的定位是 **fcitx5 抢了 `org.freedesktop.IBus` 的名字**，
 这个判断本身没错 —— fcitx5 的 `libibusfrontend` 持有那个总线名，GNOME 的 `ibus-daemon` 起来看到
 `current session already has an ibus-daemon` 就以 `status=0` 退出，于是所有应用窗口的输入法全灭。
 
@@ -111,4 +111,4 @@ WAYLAND_DEBUG=1 GTK_IM_MODULE=<mode> <在 Wayland 上有输入的 GTK 程序> 2>
 2. **改完环境变量先问「这个进程是谁起的」**：D-Bus 激活 / systemd user / shell 派生三条路
    继承的环境各不相同，`env -u` 只对当前这条生效。
 3. **grep 日志要先看一行原文**。`zwp_text_input_v3@49.enable()` 与 `zwp_text_input_v3.enable`
-   差一个 `@id`，我按后者统计得到「两种模式都是 0」，差点把正确结论推翻。
+   差一个 `@id`，按后者统计得到「两种模式都是 0」，几乎推翻正确结论。

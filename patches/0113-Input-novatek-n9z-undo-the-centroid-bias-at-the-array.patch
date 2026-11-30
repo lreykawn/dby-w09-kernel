@@ -1,0 +1,118 @@
+From c35f4b59141275dc4681d863706ea147099b4f4a Mon Sep 17 00:00:00 2001
+From: lreykawn <lreykawn@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 02:01:42 +0800
+Subject: [PATCH] Input: novatek-n9z - undo the centroid bias at the array
+ boundary
+
+A finger pressed on the outermost node of the sense array only has half of
+its Gaussian sampled, so the weighted centroid is pulled inwards.  That is
+a deterministic error, not noise: with the finger width measured on this
+board (8-9 nodes above threshold in the middle, 3 in a corner, sigma about
+0.85 node) a touch whose true centre sits on node 0 reads as 0.33 node,
+i.e. 15-17 px inside, and the bias decays to zero one node in.
+
+Fix it by inverting the truncated-normal relation m = mu + sigma*phi(a)/P(a).
+The kernel has no erf, so mu is tabulated against m at 1/16 node -- the
+same quantisation the centroid already has -- and looked up symmetrically
+from either end of the axis.
+
+The mirror extrapolation that the old notes proposed was tried first in the
+model and rejected: it treats "blob touches the boundary node" as "blob is
+clipped", but a touch one pitch in still has 4% of its mass outside, so
+doubling that back pushes a position that was correct by 30 px.  A log-
+quadratic fit of the marginal profile was also measured; it removes the
+bias but its jitter is 14 px against the centroid's 1.4, because three
+nodes are not enough to fit.
+
+Applied in nvt_map_coords() on the output coordinates only.  The blob,
+ghost test, palm test and tracking all keep using the raw 1/16-node row/col,
+so multi-touch behaviour is bit-identical.  edge_fix=0 turns it off at
+runtime, which is also the A/B switch.
+---
+ drivers/input/touchscreen/novatek-n9z-afe.c | 59 ++++++++++++++++++++-
+ 1 file changed, 57 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/input/touchscreen/novatek-n9z-afe.c b/drivers/input/touchscreen/novatek-n9z-afe.c
+index fa7474a..41493b7 100644
+--- a/drivers/input/touchscreen/novatek-n9z-afe.c
++++ b/drivers/input/touchscreen/novatek-n9z-afe.c
+@@ -159,6 +159,35 @@ static unsigned int edge_ghost_area = 6;
+ module_param(edge_ghost_area, uint, 0644);
+ MODULE_PARM_DESC(edge_ghost_area, "第 0 列鬼影触点的最大节点数，0 关闭");
+ 
++/*
++ * 阵列边界处的质心偏置修正。
++ *
++ * 手指压在阵列最外侧一格时，只有一半的高斯被采到，加权质心必然向阵列
++ * 内部偏。这不是噪声，是确定性的系统误差：按实测指尖宽度（中央连通域
++ * 8~9 个节点、角落只剩 3 个，对应 σ≈0.85 节点）算，真值落在节点 0 上
++ * 时质心读数是 0.33 节点，即 x 方向偏 17 px、y 方向偏 17 px；真值落在
++ * 半个节点外时偏 8 px；一个节点以外就没有偏置了。
++ *
++ * 修正的办法是反解截断正态：观测质心 m 与真值 μ 的关系是
++ *   m = μ + σ·φ(α)/Φc(α)，α = (−0.5 − μ)/σ
++ * 迭代几次就能反解出 μ。内核里没有 erf，所以把 μ 做成 m 的查表，按
++ * 1/16 节点（与质心同样的定点粒度）直接索引，表尾 m ≥ 1.125 节点时
++ * 修正量为 0。
++ *
++ * 表由 dist/touch/edge-bias.py 生成，判据也在那里：
++ *   μ=0 时偏置 17 px → 修正后 3 px；μ=0.5 时 8 px → 2 px；
++ *   μ≥1 时不修正；噪声下修正函数的斜率 < 1，不会放大抖动。
++ * 注意「朴素镜像外推」是错的：它把 μ=1 的触点也往外推 31 px。
++ */
++static unsigned int edge_fix = 1;
++module_param(edge_fix, uint, 0644);
++MODULE_PARM_DESC(edge_fix, "阵列边界的质心偏置修正，0 关闭");
++
++#define NVT_EDGE_FIX_STEPS 18	/* 表覆盖 0 .. 17/16 节点 */
++static const s16 nvt_edge_fix_tab[NVT_EDGE_FIX_STEPS] = {
++	0, 0, 0, 0, 0, 0, 0, 1, 3, 5, 7, 8, 10, 11, 12, 14, 15, 16,
++};
++
+ /*
+  * 状态字是否表明 AFE 正在输出电容帧。固件处于 bootloader 或 AFE 任务
+  * 尚未启动时，读命令由 SRAM 通路应答，状态字为 40 00 00 00 一类数据，
+@@ -753,6 +782,30 @@ static u32 nvt_stretch(u32 v, unsigned int lo, unsigned int hi, u32 max)
+ 	return clamp_val(out, 0, max - 1);
+ }
+ 
++/*
++ * 把 1/16 节点的定点坐标从「阵列边界内偏」修回真值。
++ * q14 是 Q14 定点（16384 = 1 个节点），nodes 是该轴的节点数。两端对称：
++ * 上界一侧先镜像到「距边节点的距离」再查同一张表。
++ */
++static s64 nvt_edge_fix_axis(s64 q14, unsigned int nodes)
++{
++	s64 idx, rev, last;
++
++	if (!edge_fix || q14 < 0 || nodes < 2)
++		return q14;
++
++	idx = q14 / 1024;
++	if (idx < NVT_EDGE_FIX_STEPS)
++		return (s64)nvt_edge_fix_tab[idx] * 1024;
++
++	last = (s64)(nodes - 1) * 16384;
++	rev = last - q14;
++	if (rev >= 0 && rev < (s64)NVT_EDGE_FIX_STEPS * 1024)
++		return last - (s64)nvt_edge_fix_tab[rev / 1024] * 1024;
++
++	return q14;
++}
++
+ static void nvt_map_coords(struct nvt_data *ts, struct nvt_contact *c)
+ {
+ 	u64 row = c->row;
+@@ -769,8 +822,10 @@ static void nvt_map_coords(struct nvt_data *ts, struct nvt_contact *c)
+ 		 * col/row 是 1/16 节点的定点值，×1024 得 Q14，
+ 		 * +8192 补半个节距（电极中心在半个节距处）。
+ 		 */
+-		x = nvt_axis_px((s64)col * 1024 + 8192, ts->x_max, NVT_COLS);
+-		y = nvt_axis_px((s64)row * 1024 + 8192, ts->y_max, NVT_ROWS);
++		x = nvt_axis_px(nvt_edge_fix_axis((s64)col * 1024, NVT_COLS) + 8192,
++				ts->x_max, NVT_COLS);
++		y = nvt_axis_px(nvt_edge_fix_axis((s64)row * 1024, NVT_ROWS) + 8192,
++				ts->y_max, NVT_ROWS);
+ 
+ 		/*
+ 		 * 设备树里的分段校准表是按旧的（错的）轴序实测出来的像素

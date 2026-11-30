@@ -1,0 +1,173 @@
+From 1be73f8c764a9382f39a67cb205cd2f463d73212 Mon Sep 17 00:00:00 2001
+From: lreykawn <lreykawn@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 03:38:00 +0800
+Subject: [PATCH] Input: novatek-n9z - smooth touch position inside the press anchor box
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+「点了没反应、得点第二下」的机制查清了：GTK 判定一次点击，要求按下到
+抬起之间指针位移小于拖动门限（默认 8 px），超了就当成拖动、这次点击被
+吞掉。而实测手指静止按住时坐标跨度 x/y 各 p50 = 9 px、p90 = 19~29 px，
+抬笔前那一帧因为只剩残尾节点还会跳 12~18 px。用改前的真实轨迹离线回放：
+54 段静止按压里两轴跨度都 <= 8 px 的只有 26% —— 四分之三的点按在系统
+看来是「拖了一下」。
+
+先试过死区（差不到 N px 就不动），**不成立**：抖动幅度本身就大于任何
+敢用的死区，死区只会把连续抖动变成一格格跳。真正降方差的是平均，所以
+改成「按下锁定框内的指数平均」：
+
+  - 以按下点为锚，原始位置离锚不超过 touch_unlock_px(40) 时按
+    out += (raw - out) / touch_smooth_div(4) 逼近；整数除法向零截断，
+    原地不动时输出直接停住。
+  - 离锚超过 40 px 判定为真滑动，当帧起直通，滑动/惯性滚动零延迟。
+  - 新触点的第一帧永远是原始位置，点击落点不受影响。
+  - weak_hold_frames(2)：只剩弱尾巴（major=0）时沿用上次坐标，专治
+    抬笔前那一跳；连续这么多帧仍无强节点就承认，免得真轻触被冻住。
+
+同一份轨迹回放的效果：x 跨度 p50 9→2、y p50 9→3；两轴都 <= 8 px 的
+静止段 26%→93%。代价是框内跟随有约 3 帧（23 ms）延迟，一进真滑动就解锁。
+
+新参数：touch_smooth_div / touch_unlock_px / weak_hold_frames，
+只读计数：smooth_frames / weak_holds / unlock_count。
+---
+ drivers/input/touchscreen/novatek-n9z-afe.c | 100 ++++++++++++++++++++
+ drivers/input/touchscreen/novatek-n9z.h     |   4 +
+ 2 files changed, 104 insertions(+)
+
+diff --git a/drivers/input/touchscreen/novatek-n9z-afe.c b/drivers/input/touchscreen/novatek-n9z-afe.c
+index 4a4c08f..6ec3dc0 100644
+--- a/drivers/input/touchscreen/novatek-n9z-afe.c
++++ b/drivers/input/touchscreen/novatek-n9z-afe.c
+@@ -340,6 +340,61 @@ module_param(touch_hold_frames, uint, 0644);
+ MODULE_PARM_DESC(touch_hold_frames,
+ 		 "整帧 0 触点时保持上一帧位置几帧再释放（吸收信号抖动），0 关闭");
+ 
++/*
++ * 触点位置稳定器（touch_smooth_div / touch_unlock_px / weak_hold_frames）。
++ *
++ * 两次实测把「点击不灵」的机制钉住了：GTK 判定一次点击，要求按下到抬起
++ * 之间指针位移小于它的拖动门限（默认 8 px），超了就当成拖动，这次点击
++ * 被吞掉。而手指静止按住时实测坐标跨度 x/y 各 p50 = 9~13 px、p90 = 19~29，
++ * 抬笔前那一帧因为只剩残尾节点还会跳 12~18 px —— 也就是说相当一部分
++ * 点按在系统看来是「拖了一下」，体感就是「点了没反应、得点第二下」。
++ *
++ * 试过死区（差不到 N px 就不动）：**没用**，因为抖动幅度本身就大于任何
++ * 敢用的死区，死区只会把连续抖动变成一格格跳。真正能降方差的是平均，
++ * 所以改成「锁定框内的指数平均」：
++ *
++ *   - 以按下点为锚，原始位置离锚不超过 touch_unlock_px 时，上报值按
++ *     `out += (raw - out) / touch_smooth_div` 逼近。整数除法天然带截断，
++ *     原地不动时输出直接停住。α=1/4 的 EMA 对白噪声的幅度衰减约 0.38，
++ *     9 px 的抖动变成 3 px 左右，压到拖动门限以下。
++ *   - 一旦离锚超过 touch_unlock_px，判定为真的在滑动，**当帧起直接
++ *     直通**，滑动/惯性滚动一点延迟都不加。
++ *   - 新触点的第一帧永远是原始位置，点击落点不受影响。
++ *
++ * 代价是框内移动有约 3 帧（120 Hz 下 23 ms）的跟随延迟；框只有几十 px，
++ * 真正的拖动一进去就解锁，所以日常感觉不到。
++ *
++ * 另一个来源是残尾（weak_hold_frames）：抬笔前那几帧一个强节点都没有、
++ * 只剩生长出来的弱尾巴，质心会偏出去十几 px。连续这么多帧仍然没有强
++ * 节点就承认它，免得真正的轻触被永久冻住。
++ */
++static unsigned int touch_smooth_div = 4;
++module_param(touch_smooth_div, uint, 0644);
++MODULE_PARM_DESC(touch_smooth_div,
++		 "按下后位置指数平均的分母：4 = α1/4，1 = 直通不加平滑，0 关闭");
++
++static unsigned int touch_unlock_px = 40;
++module_param(touch_unlock_px, uint, 0644);
++MODULE_PARM_DESC(touch_unlock_px,
++		 "离按下点超过这么多 px 就解锁为直通（真滑动不加延迟），0 = 永远平滑");
++
++static unsigned int weak_hold_frames = 2;
++module_param(weak_hold_frames, uint, 0644);
++MODULE_PARM_DESC(weak_hold_frames,
++		 "只剩弱尾巴（major=0）时沿用上次坐标的帧数上限，0 关闭");
++
++static unsigned int smooth_frames;
++module_param(smooth_frames, uint, 0444);
++MODULE_PARM_DESC(smooth_frames, "累计被指数平均平滑的帧数（只读）");
++
++static unsigned int weak_holds;
++module_param(weak_holds, uint, 0444);
++MODULE_PARM_DESC(weak_holds, "累计被残尾保持按平的帧数（只读）");
++
++static unsigned int unlock_count;
++module_param(unlock_count, uint, 0444);
++MODULE_PARM_DESC(unlock_count, "累计解锁为直通的触点数（只读，判滑动用）");
++
+ /*
+  * 判掌计数器（只读）。调参不能靠猜：这五项分别对应一条丢弃判据，
+  * 加一个面积直方图，用户正常用一段时间就能看出到底哪条在误杀。
+@@ -1721,6 +1776,51 @@ static void nvt_report_contacts(struct nvt_data *ts, struct nvt_contact *cur,
+ 		if (j < 0)
+ 			continue;
+ 
++		/*
++		 * 位置稳定（见 touch_smooth_div / weak_hold_frames）。只对
++		 * 「延续的触点」生效：新触点的第一帧必须用真实位置，否则
++		 * 点击永远落在上一指的位置上。
++		 */
++		if (ts->prev[j].used && ts->prev[j].id == cur[i].id) {
++			if (!cur[i].major && weak_hold_frames &&
++			    ts->prev[j].weak < (int)weak_hold_frames) {
++				cur[i].x = ts->prev[j].x;
++				cur[i].y = ts->prev[j].y;
++				cur[i].weak = ts->prev[j].weak + 1;
++				weak_holds++;
++			} else {
++				struct nvt_contact *pv = &ts->prev[j];
++
++				cur[i].weak = 0;
++
++				if (!pv->unlocked && touch_unlock_px &&
++				    (abs(cur[i].x - pv->ax) > (int)touch_unlock_px ||
++				     abs(cur[i].y - pv->ay) > (int)touch_unlock_px)) {
++					pv->unlocked = true;
++					unlock_count++;
++				}
++
++				if (!pv->unlocked && touch_smooth_div > 1) {
++					int dx = cur[i].x - pv->x;
++					int dy = cur[i].y - pv->y;
++
++					cur[i].x = pv->x + dx / (int)touch_smooth_div;
++					cur[i].y = pv->y + dy / (int)touch_smooth_div;
++					smooth_frames++;
++				}
++
++				cur[i].ax = pv->ax;
++				cur[i].ay = pv->ay;
++				cur[i].unlocked = pv->unlocked;
++			}
++		} else {
++			/* 新触点：锚点＝原始落点，不进平滑 */
++			cur[i].weak = 0;
++			cur[i].ax = cur[i].x;
++			cur[i].ay = cur[i].y;
++			cur[i].unlocked = false;
++		}
++
+ 		input_mt_slot(ts->input, j);
+ 		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
+ 		input_report_abs(ts->input, ABS_MT_POSITION_X, cur[i].x);
+diff --git a/drivers/input/touchscreen/novatek-n9z.h b/drivers/input/touchscreen/novatek-n9z.h
+index 157d161..5eb5979 100644
+--- a/drivers/input/touchscreen/novatek-n9z.h
++++ b/drivers/input/touchscreen/novatek-n9z.h
+@@ -200,6 +200,10 @@ struct nvt_contact {
+ 	int area;	/* 连通区域内的节点数 */
+ 	int pressure;
+ 	int major;
++	int weak;	/* 连续弱帧数（位置保持用，见 weak_hold_frames） */
++	int ax;		/* 按下点，位置平滑的锁定框中心 */
++	int ay;
++	bool unlocked;	/* 离按下点太远，本触点后续直通不平滑 */
+ 	/*
+ 	 * 连通域形状。面积分不出「指腹」和「被截断的掌侧」——两者都能
+ 	 * 落在 12~23 节点；鸿蒙靠 maxAxisMajor + ellipseRate 区分，
+-- 
+2.53.0
+

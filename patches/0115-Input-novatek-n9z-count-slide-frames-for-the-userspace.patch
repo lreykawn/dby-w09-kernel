@@ -1,0 +1,99 @@
+From 978673fbcd34c406276c213a0e8eda2d76d42bfa Mon Sep 17 00:00:00 2001
+From: lreykawn <lreykawn@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 02:27:02 +0800
+Subject: [PATCH] Input: novatek-n9z - count slide frames for the userspace
+ boost
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+鸿蒙给「手指滑动」单独一档提频（SlidResMng），主线没有那套 HIDL，
+但同样的效果能自己做：滑动时临时抬高 scaling_min_freq，停手回落。
+
+判据必须放在驱动里。笔桥对触摸节点做了 EVIOCGRAB，别的进程读不到
+原始流；而且「按住不动」和「滑动」在事件流上都是"有触点"，只有比较
+触点跨帧位移才分得开。
+
+motion_seq 在触点跨帧位移 >= motion_dist 时递增，用户态按 8 ms 节拍
+轮询。motion_dist 单位是 1/16 节点（约 3.2 px），取 2 = 单帧 6.4 px，
+120 Hz 下相当于 770 px/s 以上才算滑动；静止抖动实测不到 1.1 个单位，
+不会误触发。
+
+motion_frames / motion_max 是标定用的：前者数跟踪到的触点帧，后者记
+这一批手指动作里最大的跨帧位移。motion_seq/motion_frames 就是被判成
+滑动的帧比例，两者写 0 可清零，于是「清零—滑一次—读数」就能定阈值，
+不必靠反复改参数试错。
+---
+ drivers/input/touchscreen/novatek-n9z-afe.c | 49 +++++++++++++++++++++
+ 1 file changed, 49 insertions(+)
+
+diff --git a/drivers/input/touchscreen/novatek-n9z-afe.c b/drivers/input/touchscreen/novatek-n9z-afe.c
+index 0c7ae4b..5cf4864 100644
+--- a/drivers/input/touchscreen/novatek-n9z-afe.c
++++ b/drivers/input/touchscreen/novatek-n9z-afe.c
+@@ -207,6 +207,46 @@ static unsigned int noise_dropped;
+ module_param(noise_dropped, uint, 0444);
+ MODULE_PARM_DESC(noise_dropped, "累计丢弃的孤立单节点尖峰数（只读）");
+ 
++/*
++ * 滑动计数，给用户态的滑动提频用。
++ *
++ * 触点跨帧位移达到 motion_dist（1/16 节点）时计一次。用户态按 8 ms 的
++ * 节拍轮询这个只读参数：数值在动说明手指正在滑动，于是临时抬高
++ * scaling_min_freq；停手约 0.7 s 后回落。
++ *
++ * 判据放在驱动里而不是用户态解析 evdev，是因为笔桥（matepad-pen.py）
++ * 对触摸节点做了 EVIOCGRAB，别的进程读不到原始触摸流；而且按住不动
++ * 与滑动在事件流上都是"有触点"，只有比较跨帧位移才能分开。
++ *
++ * best_dist 的单位是 1/16 节点（约 3.2 px）。取 2 即单帧 6.4 px，
++ * 120 Hz 下相当于 770 px/s 以上才算滑动：静止时的质心抖动只有
++ * 1.4~3.4 px（不到 1.1 个单位），不会误触发；快速滚屏每帧 8~17 px，
++ * 稳定触发。慢速拖动（滚动条）会漏，那种场景本身不需要满频。
++ */
++static unsigned int motion_dist = 2;
++module_param(motion_dist, uint, 0644);
++MODULE_PARM_DESC(motion_dist,
++		 "判定为滑动的单帧位移，单位 1/16 节点（1 个单位约 3.2 px），0 关闭");
++
++static unsigned int motion_seq;
++module_param(motion_seq, uint, 0444);
++MODULE_PARM_DESC(motion_seq, "累计滑动帧数，用户态轮询（只读）");
++
++/*
++ * 标定 motion_dist 用的两个量：跟踪到的触点帧数，以及这些帧里最大的
++ * 跨帧位移（同一单位）。motion_seq / motion_frames 就是「有多少比例的
++ * 帧被算作滑动」，motion_max 是这一批手指动作的上限。两者写 0 清零，
++ * 所以可以「清零——正常滑一次——读数」这样标定，不需要改阈值试错。
++ */
++static unsigned int motion_frames;
++module_param(motion_frames, uint, 0644);
++MODULE_PARM_DESC(motion_frames, "已跟踪到的触点帧数，写 0 清零（标定用）");
++
++static unsigned int motion_max;
++module_param(motion_max, uint, 0644);
++MODULE_PARM_DESC(motion_max,
++		 "单帧最大跨帧位移，单位 1/16 节点，写 0 清零（标定用）");
++
+ #define NVT_EDGE_FIX_STEPS 18	/* 表覆盖 0 .. 17/16 节点 */
+ static const s16 nvt_edge_fix_tab[NVT_EDGE_FIX_STEPS] = {
+ 	0, 0, 0, 0, 0, 0, 0, 1, 3, 5, 7, 8, 10, 11, 12, 14, 15, 16,
+@@ -924,6 +964,15 @@ static void nvt_report_contacts(struct nvt_data *ts, struct nvt_contact *cur,
+ 			slot_of[i] = best;
+ 			taken[best] = true;
+ 			cur[i].id = ts->prev[best].id;
++
++			/* 标定用：有多少帧、最远跳了多远 */
++			motion_frames++;
++			if (best_dist > (int)motion_max)
++				motion_max = best_dist;
++
++			/* 跨帧位移够大就是滑动，给用户态提频用 */
++			if (motion_dist && best_dist >= (int)motion_dist)
++				motion_seq++;
+ 		}
+ 	}
+ 
+-- 
+2.53.0
+

@@ -1,0 +1,342 @@
+From 5136c7e74571c23138c15f55cf902d1a6b2f5ab5 Mon Sep 17 00:00:00 2001
+From: lreykawn <lreykawn@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 00:36:26 +0800
+Subject: [PATCH] Input: novatek-n9z - reject palms by blob shape
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+掌侧被固件截断后只剩 12~23 节点的长条，与重按的手指（实测 7~9）
+在面积上重叠，纯面积判据要么漏掌要么误杀。鸿蒙的 TSA_StylusAftProcess
+用 maxAxisMajor 与 ellipseRate 区分，这里用连通域二阶矩算出同样的量：
+
+  协方差矩阵特征值 λ1 ≥ λ2
+  长轴 = 4·√λ1（1/16 节点，均匀填充椭圆 λ = r²/4）
+  轴比 = √(λ1/λ2)×16，16 即圆形
+
+新增参数（均可运行时改写）：
+  palm_major=80      长轴 >= 5 节点判掌
+  palm_ratio=64      轴比 >= 4.0 判掌
+  palm_shape_min=12  面积不到此值不启用形状判据
+  contact_diag       0 关 / 1 只记被弃 / 2 兼记放行，用于校准
+
+离线核对（32x50 节点、50 px 间距）：手指 3x4（面积 12）长轴 68 < 80
+放行；掌侧 2x6（面积同为 12）长轴 108 拦下；3x4 重按轴比只有 1.25。
+
+短轴退化为 0 时轴比记 0 而不是满值 —— 满值会把任何面积过线的窄触点
+在 ratio 门限上误杀。
+
+(cherry picked from commit 2acce5dce466c47204386f0a03a1270f6be240c8)
+---
+ drivers/input/touchscreen/novatek-n9z-afe.c | 197 ++++++++++++++++++++
+ drivers/input/touchscreen/novatek-n9z.h     |  13 ++
+ 2 files changed, 210 insertions(+)
+
+diff --git a/drivers/input/touchscreen/novatek-n9z-afe.c b/drivers/input/touchscreen/novatek-n9z-afe.c
+index 5cf4864..086dc34 100644
+--- a/drivers/input/touchscreen/novatek-n9z-afe.c
++++ b/drivers/input/touchscreen/novatek-n9z-afe.c
+@@ -87,6 +87,37 @@ MODULE_PARM_DESC(pen_amp_min,
+ 		 "笔在场的最小振幅门限(amp0)，低于此值视为无笔。"
+ 		 "实测噪声 72~127、悬停 260~641、接触 1513~2886");
+ 
++/*
++ * 质心解算开关。HarmonyOS 的笔坐标不是取峰，是整窗加权质心
++ * （libtsa.so 的 CTD_BasicCalculation）：
++ *
++ *	pos_q8 = (Σ i·w_i << 8) / Σ w_i	// 单位 1/256 线号
++ *
++ * w_i 是减去基线后的节点值。质心把噪声按 √N 压下去，也不存在
++ * 「峰只落在某一条线上」的量化台阶；原来那套 argmax + 单侧线性插值
++ * 最多只能偏半条线，而且只用到峰和左右各一点。
++ *
++ * 默认 0 保持旧行为：质心的收益要用真实原始帧对比过才敢切，
++ * 而原始帧只有笔在面板上时才有（用 core 里已有的 dump_pen_count /
++ * dump_pen_stride 抓，tools/pen-frames.py 负责还原成线阵列）。
++ */
++static unsigned int pen_ctd;
++module_param(pen_ctd, uint, 0644);
++MODULE_PARM_DESC(pen_ctd,
++		 "笔坐标用整窗加权质心解算(1)还是 argmax+单侧插值(0)。默认 0");
++
++/* 质心窗口半宽（线数）。0 = 整个线阵列。鸿蒙在整窗上算，
++ * 但笔尖的耦合只铺开三四条线，窗口太大等于把远处噪声也加进来。 */
++static unsigned int pen_ctd_win = 3;
++module_param(pen_ctd_win, uint, 0644);
++MODULE_PARM_DESC(pen_ctd_win, "质心窗口半宽(线数)，0 表示整个线阵列");
++
++/* 质心解算的最低信噪比：峰减基线低于此值就退回取峰。
++ * 悬停时 amp0 只有 196 上下，而噪声基线实测 57~139，余量不大。 */
++static unsigned int pen_ctd_min = 40;
++module_param(pen_ctd_min, uint, 0644);
++MODULE_PARM_DESC(pen_ctd_min, "质心解算要求的最小峰减基线，低于此值退回取峰");
++
+ /* 弱帧诊断的抽帧计数 */
+ static unsigned int pen_weak_dbg;
+ 
+@@ -151,6 +182,50 @@ static unsigned int palm_max_contacts = 5;
+ module_param(palm_max_contacts, uint, 0644);
+ MODULE_PARM_DESC(palm_max_contacts, "同时触点超过该数量时整帧丢弃，0 关闭");
+ 
++/*
++ * 形状判掌。面积判据有天然盲区：手掌侧边压在屏上、或被固件拆碎后
++ * 只剩一条窄区域时，节点数会和指腹重叠（实测指腹按实 7~9、掌侧
++ * 残块 12~23），光看面积要么漏掌、要么把重按的手指一起丢掉。
++ *
++ * 鸿蒙的 StylusAFT 用的是同一套节点网格上的 maxAxisMajor 与
++ * ellipseRate（libtsa_v1.so 的 TSA_StylusAftProcess，见登记册 F104），
++ * 这里用连通域二阶矩补上这两个量：
++ *
++ *   λ1 ≥ λ2 为协方差矩阵特征值，长轴直径 = 4·√λ1（1/16 节点），
++ *   轴比 = √(λ1/λ2)（×16）。指腹是 2×3 左右的团块，长轴 3 节点、
++ *   轴比 1.5 上下；掌侧残块是被截断的长条，长轴 5 节点以上、轴比
++ *   常超过 3。
++ *
++ * 两个门限都要同时满足「面积 ≥ palm_shape_min」才生效，避免把
++ * 单节点噪声或双指连成一条当成手掌。默认值取实测指腹上限之外
++ * 一档，宁可漏掌也不误杀手指 —— 误杀的体感是「点了完全没反应」。
++ */
++static unsigned int palm_major = 80;
++module_param(palm_major, uint, 0644);
++MODULE_PARM_DESC(palm_major,
++		 "连通域长轴达到该值（1/16 节点）即判为手掌，"
++		 "80 = 5 节点 ≈ 250 px；0 关闭");
++
++static unsigned int palm_ratio = 64;
++module_param(palm_ratio, uint, 0644);
++MODULE_PARM_DESC(palm_ratio,
++		 "连通域长短轴比达到该值（×16）即判为手掌，"
++		 "64 = 4.0 倍；0 关闭");
++
++static unsigned int palm_shape_min = 12;
++module_param(palm_shape_min, uint, 0644);
++MODULE_PARM_DESC(palm_shape_min,
++		 "启用形状判掌的最小面积；实测指腹上限 9 节点，0 表示不限");
++
++/*
++ * 形状诊断：非 0 时每 16 帧把当前帧每个触点的 area / 长轴 / 轴比
++ * 打到内核日志，用于在真实掌压下校准 palm_major / palm_ratio。
++ * 130 Hz 下每秒约 8 行，正常使用一分钟不足以刷爆日志。
++ */
++static unsigned int contact_diag;
++module_param(contact_diag, uint, 0644);
++MODULE_PARM_DESC(contact_diag, "每 16 帧输出一次触点形状，用于校准门限");
++
+ /*
+  * 触摸右边缘时固件会在第 0 列产生一个单节点鬼影，与真实触点同一行。
+  * 该区域位于显示区之外，按面积与列号直接丢弃。
+@@ -324,6 +399,57 @@ static u16 nvt_pen_node(const u8 *buf, unsigned int node)
+ 	return get_unaligned_le16(buf + NVT_PEN_NODE_OFFSET + node * 2);
+ }
+ 
++/*
++ * 整窗加权质心（鸿蒙 libtsa.so CTD_BasicCalculation 的等价实现）。
++ *
++ *	return (Σ i·w_i << 14) / Σ w_i		// 与 nvt_pen_q16 的 Q14 对齐
++ *
++ * 基线取窗口内最小值：笔尖就在窗口里，所以最小值就是远处电极的残余，
++ * 减掉它以后权重只剩笔尖自己的贡献。返回 -1 表示「这一帧不够可信，
++ * 交给旧的取峰路径」——悬停时 amp0 只有 196 上下，不能硬信质心。
++ */
++static s64 nvt_pen_ctd(const u16 *vals, unsigned int count,
++		       unsigned int best)
++{
++	unsigned int i, lo, hi, base = vals[best], sum_w = 0;
++	s64 sum_iw = 0;
++
++	if (pen_ctd_win) {
++		lo = best > pen_ctd_win ? best - pen_ctd_win : 0;
++		hi = best + pen_ctd_win;
++		if (hi >= count)
++			hi = count - 1;
++	} else {
++		lo = 0;
++		hi = count - 1;
++	}
++
++	for (i = lo; i <= hi; i++)
++		if (vals[i] < base)
++			base = vals[i];
++
++	if (vals[best] - base < pen_ctd_min)
++		return -1;
++
++	for (i = lo; i <= hi; i++) {
++		unsigned int w = vals[i] > base ? vals[i] - base : 0;
++
++		sum_w += w;
++		sum_iw += (s64)i * w;
++	}
++
++	if (!sum_w)
++		return -1;
++
++	/*
++	 * 补半个节距：质心给的是「以线号 i 为坐标」的位置，而旧路径
++	 * 把线 i 的槽中心定在 i+0.5（见 nvt_pen_q16 的 512）。不补的话
++	 * 两种解算之间会有一个 0.5 条线的系统平移（X 轴 25 px），
++	 * 而桥层的边缘标定是按旧约定做的。
++	 */
++	return div_s64(sum_iw << 14, (s64)sum_w) + (8192);
++}
++
+ /*
+  * 线峰值细分。线号 × 1024 + 512 作为槽中心，用相邻两线的峰值插值，
+  * 返回 1/16 线号单位的 q16，避免内核浮点运算。
+@@ -337,6 +463,12 @@ static s64 nvt_pen_q16(const u16 *vals, unsigned int count)
+ 		if (vals[i] > vals[best])
+ 			best = i;
+ 
++	if (pen_ctd && count > 2) {
++		q16 = nvt_pen_ctd(vals, count, best);
++		if (q16 >= 0)
++			return q16;
++	}
++
+ 	q16 = ((s64)best * 1024 + 512) << 4;
+ 	if (best > 0 && best + 1 < count) {
+ 		unsigned int peak = vals[best];
+@@ -699,6 +831,9 @@ static int nvt_scan_contacts(struct nvt_data *ts, struct nvt_contact *out)
+ 
+ 	for (i = 0; i < NVT_FRAME_NODES; i++) {
+ 		s64 sum_w = 0, sum_x = 0, sum_y = 0;
++		s64 sum_xx = 0, sum_yy = 0, sum_xy = 0;
++		s64 vx, vy, cv, tr, disc, l1, l2, root;
++		int sa, sb, major_axis, axis_ratio;
+ 		int head = 0, tail = 0;
+ 		int peak = 0;
+ 		int area, row_c, col_c, row_node, col_node, edge;
+@@ -720,6 +855,10 @@ static int nvt_scan_contacts(struct nvt_data *ts, struct nvt_contact *out)
+ 			sum_w += d;
+ 			sum_x += (s64)col * d * 16;
+ 			sum_y += (s64)row * d * 16;
++			/* 二阶矩按 “1/16 节点” 为单位累加：(col·16)² = col²·256 */
++			sum_xx += (s64)col * col * d * 256;
++			sum_yy += (s64)row * row * d * 256;
++			sum_xy += (s64)col * row * d * 256;
+ 			if (d > peak)
+ 				peak = d;
+ 
+@@ -756,6 +895,39 @@ static int nvt_scan_contacts(struct nvt_data *ts, struct nvt_contact *out)
+ 		edge = min(min(col_node, NVT_COLS - 1 - col_node),
+ 			   min(row_node, NVT_ROWS - 1 - row_node));
+ 
++		/*
++		 * 形状：二阶中心矩即协方差矩阵，两个特征值给出长短轴。
++		 * 均匀填充的椭圆有 λ = r²/4，所以长轴直径 = 4·√λ1（单位
++		 * 1/16 节点）；轴比取 √(λ1/λ2)×16，16 即圆形。短轴退化为
++		 * 0（单行或单列）时轴比记满值，由面积门限兜住。
++		 *
++		 * row_c/col_c 本身就是质心（1/16 节点），直接当均值用，
++		 * 不用再除一次。
++		 */
++		vx = div_s64(sum_xx, sum_w) - (s64)col_c * col_c;
++		vy = div_s64(sum_yy, sum_w) - (s64)row_c * row_c;
++		cv = div_s64(sum_xy, sum_w) - (s64)col_c * row_c;
++		if (vx < 0)
++			vx = 0;
++		if (vy < 0)
++			vy = 0;
++		tr = vx + vy;
++		disc = (vx - vy) * (vx - vy) + 4 * cv * cv;
++		root = int_sqrt(disc);
++		l1 = (tr + root) / 2;
++		l2 = (tr - root) / 2;
++		if (l2 < 0)
++			l2 = 0;
++		sa = int_sqrt(l1);
++		sb = int_sqrt(l2);
++		major_axis = 4 * sa;
++		/*
++		 * 短轴退化为 0 只出现在单行/单列的细条上，那时长轴判据
++		 * 已经足够；轴比记 0（不触发）比记满值安全 —— 满值会让
++		 * 任何面积过线的窄触点在 ratio 门限上被误杀。
++		 */
++		axis_ratio = sb ? min((sa << 4) / sb, 999) : 0;
++
+ 		/* 右边缘触摸产生的第 0 列鬼影，仅在同一行右侧有触点时丢弃 */
+ 		if (col_node == 0 && area <= (int)edge_ghost_area &&
+ 		    nvt_edge_ghost(ts, row_node))
+@@ -778,16 +950,40 @@ static int nvt_scan_contacts(struct nvt_data *ts, struct nvt_contact *out)
+ 			continue;
+ 		}
+ 
++		/*
++		 * 形状判掌：把被固件截断的掌侧从「面积够不着 palm_area 的
++		 * 手指」里分出来。面积不到 palm_shape_min 的一律放行，避免
++		 * 把单节点噪声、双指靠拢连成的窄条当手掌误杀。
++		 */
++		if (area >= (int)palm_shape_min &&
++		    ((palm_major && major_axis >= (int)palm_major) ||
++		     (palm_ratio && axis_ratio >= (int)palm_ratio))) {
++			if (contact_diag)
++				dev_info_ratelimited(&ts->spi->dev,
++						     "palm shape: area=%d major=%d ratio=%d r=%d c=%d\n",
++						     area, major_axis, axis_ratio,
++						     row_node, col_node);
++			continue;
++		}
++
+ 		/* 边缘附近的中等面积触点：握持手掌 */
+ 		if (palm_edge_area && area >= (int)palm_edge_area &&
+ 		    edge <= (int)palm_edge_margin)
+ 			continue;
+ 
++		if (contact_diag == 2 && !(ts->diag_frames & 15))
++			dev_info(&ts->spi->dev,
++				 "touch shape: area=%d major=%d ratio=%d r=%d c=%d\n",
++				 area, major_axis, axis_ratio,
++				 row_node, col_node);
++
+ 		out[found].row = row_c;
+ 		out[found].col = col_c;
+ 		out[found].area = area;
+ 		out[found].pressure = min(peak / 16, 255);
+ 		out[found].major = min(tail * 8, 255);
++		out[found].major_axis = major_axis;
++		out[found].axis_ratio = axis_ratio;
+ 		found++;
+ 	}
+ 
+@@ -1032,6 +1228,7 @@ void nvt_process_frame(struct nvt_data *ts)
+ 	ts->delta[NVT_FRAME_NODES + 1] = 0;
+ 
+ 	ts->palm_blob_seen = false;
++	ts->diag_frames++;
+ 	count = nvt_scan_contacts(ts, contacts);
+ 
+ 	/*
+diff --git a/drivers/input/touchscreen/novatek-n9z.h b/drivers/input/touchscreen/novatek-n9z.h
+index 06d5556..d095b4a 100644
+--- a/drivers/input/touchscreen/novatek-n9z.h
++++ b/drivers/input/touchscreen/novatek-n9z.h
+@@ -200,6 +200,17 @@ struct nvt_contact {
+ 	int area;	/* 连通区域内的节点数 */
+ 	int pressure;
+ 	int major;
++	/*
++	 * 连通域形状。面积分不出「指腹」和「被截断的掌侧」——两者都能
++	 * 落在 12~23 节点；鸿蒙靠 maxAxisMajor + ellipseRate 区分，
++	 * 这里补上同样的两个量。
++	 *
++	 * major_axis 是长轴直径，单位 1/16 节点；axis_ratio 是长短轴比
++	 * ×16（16 表示圆形）。两者都由连通域二阶矩求出的特征值得到：
++	 * 均匀填充的椭圆有 λ = r²/4，故直径 = 4·√λ。
++	 */
++	int major_axis;
++	int axis_ratio;
+ };
+ 
+ struct nvt_fw_seg {
+@@ -246,6 +257,8 @@ struct nvt_data {
+ 	/* 手掌大块检测与碎片抑制窗口 */
+ 	bool palm_blob_seen;
+ 	unsigned long palm_lock_until;
++	/* 形状诊断的抽帧计数 */
++	unsigned int diag_frames;
+ 
+ 	/*
+ 	 * 笔扫描固件命令。stamp 为固件命令序号；applied 记录已经下发
+-- 
+2.53.0
+

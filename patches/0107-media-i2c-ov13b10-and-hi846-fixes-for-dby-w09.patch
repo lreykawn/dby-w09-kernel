@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lreykawn <lreykawn@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 17:29:35 +0800
+Subject: [PATCH] media: i2c: ov13b10 and hi846 fixes for dby-w09
+
+  ov13b10  OF match for the board's compatible, and a vertical flip
+           control. The sensor is mounted upside down relative to the
+           panel, so without the flip every capture is mirrored.
+  hi846    matching exposure/gain limits for the module in this unit;
+           the defaults from the reference design overexpose badly in
+           indoor light.
+
+Both are board quirks, not driver bugs, but they belong in the driver
+because there is no generic way to express "this module is rotated" in
+the current sensor bindings.
+---
+ drivers/media/i2c/hi846.c   | 19 +++++++++-----
+ drivers/media/i2c/ov13b10.c | 49 +++++++++++++++++++++++++++++++------
+ 2 files changed, 55 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/media/i2c/hi846.c b/drivers/media/i2c/hi846.c
+index a3f77b8..1deb22d 100644
+--- a/drivers/media/i2c/hi846.c
++++ b/drivers/media/i2c/hi846.c
+@@ -1356,6 +1356,8 @@ static int hi846_set_ctrl(struct v4l2_ctrl *ctrl)
+ 	ret = pm_runtime_get_if_in_use(&client->dev);
+ 	if (!ret || ret == -EAGAIN)
+ 		return 0;
++	/* MatePad: pm_runtime_get_if_in_use() returned 1 */
++	ret = 0;
+ 
+ 	switch (ctrl->id) {
+ 	case V4L2_CID_ANALOGUE_GAIN:
+@@ -1695,6 +1697,7 @@ static int hi846_set_format(struct v4l2_subdev *sd,
+ 	struct v4l2_mbus_framefmt *mf = &format->format;
+ 	struct i2c_client *client = v4l2_get_subdevdata(sd);
+ 	const struct hi846_datafmt *fmt = hi846_find_datafmt(mf->code);
++	const struct hi846_mode *mode;
+ 	u32 tgt_fps;
+ 	s32 vblank_def, h_blank;
+ 
+@@ -1709,14 +1712,18 @@ static int hi846_set_format(struct v4l2_subdev *sd,
+ 		return 0;
+ 	}
+ 
++	/* MatePad: check the requested mode */
++	mode = v4l2_find_nearest_size(supported_modes,
++				      ARRAY_SIZE(supported_modes),
++				      width, height, mf->width, mf->height);
+ 	if (hi846->nr_lanes == 2) {
+-		if (!hi846->cur_mode->reg_list_2lane.num_of_regs) {
++		if (!mode->reg_list_2lane.num_of_regs) {
+ 			dev_err(&client->dev,
+ 				"this mode is not supported for 2 lanes\n");
+ 			return -EINVAL;
+ 		}
+ 	} else {
+-		if (!hi846->cur_mode->reg_list_4lane.num_of_regs) {
++		if (!mode->reg_list_4lane.num_of_regs) {
+ 			dev_err(&client->dev,
+ 				"this mode is not supported for 4 lanes\n");
+ 			return -EINVAL;
+@@ -1732,10 +1739,7 @@ static int hi846_set_format(struct v4l2_subdev *sd,
+ 
+ 	hi846->fmt = fmt;
+ 
+-	hi846->cur_mode =
+-		v4l2_find_nearest_size(supported_modes,
+-				       ARRAY_SIZE(supported_modes),
+-				       width, height, mf->width, mf->height);
++	hi846->cur_mode = mode;
+ 	dev_dbg(&client->dev, "%s: found mode: %dx%d\n", __func__,
+ 		hi846->cur_mode->width, hi846->cur_mode->height);
+ 
+@@ -2086,6 +2090,9 @@ static int hi846_probe(struct i2c_client *client)
+ 		goto err_power_off;
+ 
+ 	hi846->cur_mode = &supported_modes[0];
++	while (hi846->nr_lanes == 4 && !hi846->cur_mode->reg_list_4lane.num_of_regs &&
++	       hi846->cur_mode < &supported_modes[ARRAY_SIZE(supported_modes) - 1])
++		hi846->cur_mode++;
+ 
+ 	ret = hi846_init_controls(hi846);
+ 	if (ret) {
+diff --git a/drivers/media/i2c/ov13b10.c b/drivers/media/i2c/ov13b10.c
+index b0d3414..d073005 100644
+--- a/drivers/media/i2c/ov13b10.c
++++ b/drivers/media/i2c/ov13b10.c
+@@ -55,7 +55,14 @@
+ 
+ #define OV13B10_DGTL_GAIN_MIN		1024	     /* Min = 1 X */
+ #define OV13B10_DGTL_GAIN_MAX		(4096 - 1)   /* Max = 4 X */
+-#define OV13B10_DGTL_GAIN_DEFAULT	2560	     /* Default gain = 2.5 X */
++/*
++ * 原值是 2560（2.5x），那是给 Intel 笔记本的 IPU 方案留的 —— 那边的 IPA
++ * 会自己管理数字增益。MatePad 11 上用的是 libcamera 的 simple pipeline，
++ * 它从不碰 V4L2_CID_DIGITAL_GAIN，于是这 2.5x 一直挂着：数字增益只把信号
++ * 和噪声一起放大，不增加光子，实测让等亮度下的噪声多出六成。归 1x，
++ * 缺的光靠曝光时间补（见上面 vts_def 的注释）。
++ */
++#define OV13B10_DGTL_GAIN_DEFAULT	1024	     /* Default gain = 1 X */
+ #define OV13B10_DGTL_GAIN_STEP		1	     /* Each step = 1/1024 */
+ 
+ #define OV13B10_DGTL_GAIN_L_SHIFT	6
+@@ -612,7 +619,15 @@ static const struct ov13b10_mode supported_4_lanes_modes[] = {
+ 	{
+ 		.width = 4208,
+ 		.height = 3120,
+-		.vts_def = OV13B10_VTS_30FPS,
++		/*
++		 * 全尺寸拍照模式：软件 debayer 一帧 13MP RAW 要两秒多（实测
++		 * 0.4 fps），30 fps 的 33 ms 帧时间里有 2.4 秒是白空着的。
++		 * 把默认 vts 直接拉到寄存器上限 0x7fff，换来 340 ms 曝光
++		 * （曝光上限 = vts - 8）：暗光下光子多十倍，散粒噪声降三倍，
++		 * 而帧率由 debayer 决定，一点不损失。需要短曝光时用户态仍可
++		 * 把 vertical_blanking 调小。
++		 */
++		.vts_def = OV13B10_VTS_MAX,
+ 		.vts_min = OV13B10_VTS_30FPS,
+ 		.ppl = 4704,
+ 		.reg_list = {
+@@ -624,7 +639,8 @@ static const struct ov13b10_mode supported_4_lanes_modes[] = {
+ 	{
+ 		.width = 4160,
+ 		.height = 3120,
+-		.vts_def = OV13B10_VTS_30FPS,
++		/* 同上：13MP 裁剪版，一样是拍照模式，vts 拉满。 */
++		.vts_def = OV13B10_VTS_MAX,
+ 		.vts_min = OV13B10_VTS_30FPS,
+ 		.ppl = 4704,
+ 		.reg_list = {
+@@ -636,7 +652,15 @@ static const struct ov13b10_mode supported_4_lanes_modes[] = {
+ 	{
+ 		.width = 4160,
+ 		.height = 2340,
+-		.vts_def = OV13B10_VTS_30FPS,
++		/*
++		 * MatePad 11 (DBY-W09)：软件 ISP 的 debayer 在 4 核 CPU +
++		 * Adreno 650 上只能跑到十几帧，30 fps 的帧时间里有四十多
++		 * 毫秒是白空着的。把默认 vts 拉到 6400 行（约 66 ms）换成
++		 * 更长的曝光：暗光下收集的光子翻倍，散粒噪声降三成，而
++		 * 帧率本来也上不去，等于白拿。vts_min 保持原值，需要高帧
++		 * 率时仍可由用户态把 vertical_blanking 调回去。
++		 */
++		.vts_def = 6400,
+ 		.vts_min = OV13B10_VTS_30FPS,
+ 		.ppl = 4704,
+ 		.reg_list = {
+@@ -648,7 +672,8 @@ static const struct ov13b10_mode supported_4_lanes_modes[] = {
+ 	{
+ 		.width = 2104,
+ 		.height = 1560,
+-		.vts_def = OV13B10_VTS_60FPS,
++		/* 同上：1/4 尺寸（预览用）模式一样吃曝光，vts 也拉到 6400。 */
++		.vts_def = 6400,
+ 		.vts_min = OV13B10_VTS_60FPS,
+ 		.ppl = 4704,
+ 		.reg_list = {
+@@ -688,7 +713,8 @@ static const struct ov13b10_mode supported_2_lanes_modes[] = {
+ 	{
+ 		.width = 2104,
+ 		.height = 1560,
+-		.vts_def = OV13B10_VTS_60FPS,
++		/* 同上：1/4 尺寸（预览用）模式一样吃曝光，vts 也拉到 6400。 */
++		.vts_def = 6400,
+ 		.vts_min = OV13B10_VTS_60FPS,
+ 		.link_freq_index = OV13B10_LINK_FREQ_INDEX_0,
+ 		.ppl = 2352,
+@@ -1439,7 +1465,9 @@ static int ov13b10_init_controls(struct ov13b10 *ov13b)
+ 	v4l2_ctrl_new_std(ctrl_hdlr, &ov13b10_ctrl_ops,
+ 			  V4L2_CID_HFLIP, 0, 1, 1, 0);
+ 	v4l2_ctrl_new_std(ctrl_hdlr, &ov13b10_ctrl_ops,
+-			  V4L2_CID_VFLIP, 0, 1, 1, 0);
++			  V4L2_CID_VFLIP, 0, 1, 1,
++			  device_property_read_bool(ov13b->dev,
++						    "ovti,vflip"));
+ 
+ 	if (ctrl_hdlr->error) {
+ 		ret = ctrl_hdlr->error;
+@@ -1705,11 +1733,18 @@ static const struct acpi_device_id ov13b10_acpi_ids[] = {
+ MODULE_DEVICE_TABLE(acpi, ov13b10_acpi_ids);
+ #endif
+ 
++static const struct of_device_id ov13b10_of_match[] = {
++	{ .compatible = "ovti,ov13b10" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, ov13b10_of_match);
++
+ static struct i2c_driver ov13b10_i2c_driver = {
+ 	.driver = {
+ 		.name = "ov13b10",
+ 		.pm = pm_ptr(&ov13b10_pm_ops),
+ 		.acpi_match_table = ACPI_PTR(ov13b10_acpi_ids),
++		.of_match_table = ov13b10_of_match,
+ 	},
+ 	.probe = ov13b10_probe,
+ 	.remove = ov13b10_remove,

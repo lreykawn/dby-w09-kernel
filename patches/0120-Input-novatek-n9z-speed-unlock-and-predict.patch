@@ -1,0 +1,374 @@
+From aef83ea68f10494896a6bf4acbf67eec4fafb9e0 Mon Sep 17 00:00:00 2001
+From: lreykawn <lreykawn@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 10:20:07 +0800
+Subject: [PATCH 1/2] =?UTF-8?q?Input:=20novatek-n9z=20-=20=E9=80=9F?=
+ =?UTF-8?q?=E5=BA=A6=E8=A7=A3=E9=94=81=E6=8C=89=E8=BF=9E=E7=BB=AD=E4=B8=A4?=
+ =?UTF-8?q?=E5=B8=A7=E5=88=A4=E3=80=81=E4=B8=A2=E5=B8=A7=E6=8C=89=E9=80=9F?=
+ =?UTF-8?q?=E5=BA=A6=E5=A4=96=E6=8E=A8?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+照华为 THP（libtsa/libthp）的做法调手触跟手度，改三处：
+
+1. 速度解锁改成「连续两帧同向超速」才算真滑动。上一版只看单帧
+   >12 px，而新触点第二帧的粗糙质心常跳十几到几十 px、argmax 逐帧
+   换电极能跳 200 px 以上——每次点按在第二帧就解锁，之后整段直通，
+   系统看到「按下后指针走了十几 px」就判拖动，点击作废。抖动是来回
+   的、真滑动是单向的，这个判据把两者分开。
+
+2. 解锁后仍然限速，但放宽到 touch_step_max×2，不再无限直通。
+
+3. 丢触点期间按最后速度外推（TSA 的 line connection），不再把位置
+   冻在最后一帧等信号回来再跳。冻结+跳动就是「滑动一顿一顿」的来源。
+
+顺带修两个状态位错误：weak_hold 分支只搬了 x/y，ax/ay/unlocked 全丢，
+每段残尾保持都白送一次假解锁。新增 unlock_speed_count/unlock_dist_count/
+step_clamped/predict_frames 计数器，参数全部显式写进 modprobe.conf，
+不再依赖 sysfs 临时写（模块重载就回默认值，手感会莫名其妙变回去）。
+
+实测：静置 60 s hist_finger/noise_dropped 斜率为 0，rest -59/49。
+---
+ drivers/input/touchscreen/novatek-n9z-afe.c | 221 +++++++++++++++++++-
+ drivers/input/touchscreen/novatek-n9z.h     |  16 ++
+ 2 files changed, 226 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/input/touchscreen/novatek-n9z-afe.c b/drivers/input/touchscreen/novatek-n9z-afe.c
+index 7b868c5..038c528 100644
+--- a/drivers/input/touchscreen/novatek-n9z-afe.c
++++ b/drivers/input/touchscreen/novatek-n9z-afe.c
+@@ -340,6 +340,26 @@ module_param(touch_hold_frames, uint, 0644);
+ MODULE_PARM_DESC(touch_hold_frames,
+ 		 "整帧 0 触点时保持上一帧位置几帧再释放（吸收信号抖动），0 关闭");
+ 
++/*
++ * 丢触点期间按最后速度外推（华为 TSA 里叫 line connection）。
++ *
++ * 原来的做法是把位置冻在最后一帧，等信号回来再跳过去。问题是快速滑动时
++ * 面板对单点的采样时间被压缩，峰值更容易掉到门限以下，于是「冻 2 帧 →
++ * 跳一下 → 再冻 → 再跳」，屏幕上就是一顿一顿的；丢够 touch_hold_frames 帧
++ * 还会被当成抬手，指针转成 hover。
++ *
++ * 外推让指针在丢帧期间继续按原速度前进，轨迹连续，抬手判定也不受影响
++ * （释放仍然走 touch_hold_frames 的计数）。速度来自原始质心的帧间差分，
++ * 单帧已夹在 ±2 节点、累计外推再夹 ±3 节点，所以真抬手时最多多走 3 节点。
++ */
++static unsigned int touch_predict = 1;
++module_param(touch_predict, uint, 0644);
++MODULE_PARM_DESC(touch_predict, "丢触点时按最后速度外推位置，0 = 冻结在最后一帧");
++
++static unsigned int predict_frames;
++module_param(predict_frames, uint, 0444);
++MODULE_PARM_DESC(predict_frames, "累计外推的触点数（只读）");
++
+ /*
+  * 触点位置稳定器（touch_smooth_div / touch_unlock_px / weak_hold_frames）。
+  *
+@@ -378,6 +398,31 @@ module_param(touch_unlock_px, uint, 0644);
+ MODULE_PARM_DESC(touch_unlock_px,
+ 		 "离按下点超过这么多 px 就解锁为直通（真滑动不加延迟），0 = 永远平滑");
+ 
++/*
++ * 速度解锁：连续两帧同向、「单帧原始位移（|dx|+|dy|，px）」都超过这个值，
++ * 才判定手指真的在滑动，当场解锁为直通。
++ *
++ * 这里踩过一次坑，值得写下来。上一版只看**单帧**位移超过 12 px 就解锁，
++ * 理由是「静止时质心抖动单帧只有几个 px」。这个前提在 29 日换上动态基线
++ * 和 5×5 窗口质心之后就不成立了：
++ *
++ *   - 新触点的第一帧是「只有几个节点刚过门限」的粗糙质心，第二帧触点
++ *     稳定下来，raw 往往要跳十几到几十 px；
++ *   - argmax 逐帧会换电极，实测单帧能跳 200 px 以上，下一帧又跳回来。
++ *
++ * 这两种都是**孤立单帧事件**，而 12 px 的门限对它们完全敞开：每次点按
++ * 在第二帧就被解锁，之后整个触摸过程直通、不再平滑，抖动原样送到上层，
++ * 系统看到「按下后指针走了十几 px」就判成拖动 —— 点击作废。计数器上就是
++ * unlock_count 几乎等于触摸次数、smooth_frames 少得可怜。
++ *
++ * 改成「连续两帧同向」之后，来回抖动第一帧超速、第二帧反向，判据不成立；
++ * 真滑动每帧同向 15~40 px，第 2 帧（16 ms）就解锁，用户感觉不到延迟。
++ */
++static unsigned int touch_unlock_speed = 12;
++module_param(touch_unlock_speed, uint, 0644);
++MODULE_PARM_DESC(touch_unlock_speed,
++		 "连续两帧同向且单帧位移超过这么多 px 就解锁为直通，0 关闭");
++
+ /*
+  * 原始坐标限速（px/帧）。
+  *
+@@ -397,6 +442,22 @@ module_param(touch_step_max, uint, 0644);
+ MODULE_PARM_DESC(touch_step_max,
+ 		 "原始坐标每帧最大变化 px，超出的部分按此限速，防单帧跳变触发假解锁，0 关闭");
+ 
++/*
++ * 解锁之后仍然限速，但放宽到 touch_step_max × 2。
++ *
++ * 以前限速只作用于未解锁的触点，理由是「真滑动解锁后必须直通，否则快速
++ * 甩动会被拖慢」。前半句对，后半句是错的：120 Hz 下 touch_step_max 20
++ * px/帧 = 2400 px/s，而实测 motion_max = 70（1/16 节点，约 227 px）——
++ * 逐帧 argmax 跳到远处电极这种事**在滑动过程中照样发生**，一解锁就直通，
++ * 屏幕上就是隔几帧猛跳一次，这才是「滑动卡顿」的直接来源。24 日那轮把
++ * 它归到 hover 上，只治了笔、没治手。
++ *
++ * 40 px/帧 = 4800 px/s，真人手指到不了，所以限速只砍跳变、不砍操作。
++ */
++static unsigned int step_clamped;
++module_param(step_clamped, uint, 0444);
++MODULE_PARM_DESC(step_clamped, "被 touch_step_max 限速的触点数（只读）");
++
+ static unsigned int weak_hold_frames = 2;
+ module_param(weak_hold_frames, uint, 0644);
+ MODULE_PARM_DESC(weak_hold_frames,
+@@ -414,6 +475,20 @@ static unsigned int unlock_count;
+ module_param(unlock_count, uint, 0444);
+ MODULE_PARM_DESC(unlock_count, "累计解锁为直通的触点数（只读，判滑动用）");
+ 
++/*
++ * 解锁来源分项（只读）。unlock_count 只有一个总数，分不出「真滑动」和
++ * 「单帧跳变误触发」，调参只能靠猜 —— 27 日到 29 日三轮盲改都栽在这里。
++ * 这两个计数器把两条路分开：如果 unlock_speed 增长远快于手指实际的滑动
++ * 次数，说明速度判据还在被跳变骗。
++ */
++static unsigned int unlock_speed_count;
++module_param(unlock_speed_count, uint, 0444);
++MODULE_PARM_DESC(unlock_speed_count, "其中由单帧速度判据解锁的（只读）");
++
++static unsigned int unlock_dist_count;
++module_param(unlock_dist_count, uint, 0444);
++MODULE_PARM_DESC(unlock_dist_count, "其中由离按下点距离判据解锁的（只读）");
++
+ /*
+  * 判掌计数器（只读）。调参不能靠猜：这五项分别对应一条丢弃判据，
+  * 加一个面积直方图，用户正常用一段时间就能看出到底哪条在误杀。
+@@ -1109,7 +1184,7 @@ bool nvt_process_pen_frame(struct nvt_data *ts, unsigned int len)
+ /* 笔离开后抬起悬浮状态。 */
+ void nvt_release_pen(struct nvt_data *ts)
+ {
+-	if (!ts->pen_active || !ts->pen_input)
++if (!ts->pen_active || !ts->pen_input)
+ 		return;
+ 
+ 	input_report_key(ts->pen_input, BTN_TOOL_PEN, 0);
+@@ -1811,6 +1886,24 @@ static void nvt_report_contacts(struct nvt_data *ts, struct nvt_contact *cur,
+ 				cur[i].x = ts->prev[j].x;
+ 				cur[i].y = ts->prev[j].y;
+ 				cur[i].weak = ts->prev[j].weak + 1;
++				/*
++				 * 平滑状态必须跟着沿用的一起走。原来这里
++				 * 只搬了 x/y，ax/ay 落回 0、unlocked 落回
++				 * false —— 下一帧「离按下点超过 40 px」直接
++				 * 成立，每次残尾保持都会白送一次解锁，并把
++				 * 指数平均从头再来一遍。计数器上看到的就是
++				 * unlock_dist 虚高、点击仍被判拖动。
++				 */
++				cur[i].ax = ts->prev[j].ax;
++				cur[i].ay = ts->prev[j].ay;
++				cur[i].unlocked = ts->prev[j].unlocked;
++				cur[i].fast = ts->prev[j].fast;
++				cur[i].fdirx = ts->prev[j].fdirx;
++				cur[i].fdiry = ts->prev[j].fdiry;
++				cur[i].rx = ts->prev[j].rx;
++				cur[i].ry = ts->prev[j].ry;
++				cur[i].vrow = ts->prev[j].vrow;
++				cur[i].vcol = ts->prev[j].vcol;
+ 				weak_holds++;
+ 			} else {
+ 				struct nvt_contact *pv = &ts->prev[j];
+@@ -1819,24 +1912,66 @@ static void nvt_report_contacts(struct nvt_data *ts, struct nvt_contact *cur,
+ 
+ 				cur[i].weak = 0;
+ 
++				/*
++				 * 速度解锁 —— 必须连续两帧同向超速（见
++				 * touch_unlock_speed 的注释）。单帧跳变是
++				 * 新触点稳定、argmax 换电极的常态，不能算
++				 * 滑动证据；来回抖动第一帧超速、第二帧反向，
++				 * 判据自己就不成立。
++				 */
++				if (!pv->unlocked && touch_unlock_speed) {
++					int dx = raw_x - prx;
++					int dy = raw_y - pry;
++					int sx = (dx > 0) - (dx < 0);
++					int sy = (dy > 0) - (dy < 0);
++
++					if (abs(dx) + abs(dy) >
++					    (int)touch_unlock_speed) {
++						if (pv->fast &&
++						    sx == (int)pv->fdirx &&
++						    sy == (int)pv->fdiry) {
++							pv->unlocked = true;
++							unlock_count++;
++							unlock_speed_count++;
++						} else {
++							pv->fast = 1;
++							pv->fdirx = (s8)sx;
++							pv->fdiry = (s8)sy;
++						}
++					} else {
++						pv->fast = 0;
++						pv->fdirx = 0;
++						pv->fdiry = 0;
++					}
++				}
++
+ 				/*
+ 				 * 先限速再判解锁：单帧几百 px 的假跳变在
+ 				 * 这里被压到 touch_step_max 以内，攒不到
+ 				 * touch_unlock_px，不会再触发假解锁。
+-				 * 只在未解锁时限速 —— 真滑动解锁后必须
+-				 * 直通，否则快速甩动会被拖慢。
+ 				 */
+-				if (touch_step_max && !pv->unlocked) {
+-					int mx = (int)touch_step_max;
++				if (touch_step_max) {
++					int mx = pv->unlocked ?
++						 (int)touch_step_max * 2 :
++						 (int)touch_step_max;
++					bool hit = false;
+ 
+-					if (cur[i].x - prx > mx)
++					if (cur[i].x - prx > mx) {
+ 						cur[i].x = prx + mx;
+-					else if (prx - cur[i].x > mx)
++						hit = true;
++					} else if (prx - cur[i].x > mx) {
+ 						cur[i].x = prx - mx;
+-					if (cur[i].y - pry > mx)
++						hit = true;
++					}
++					if (cur[i].y - pry > mx) {
+ 						cur[i].y = pry + mx;
+-					else if (pry - cur[i].y > mx)
++						hit = true;
++					} else if (pry - cur[i].y > mx) {
+ 						cur[i].y = pry - mx;
++						hit = true;
++					}
++					if (hit)
++						step_clamped++;
+ 				}
+ 
+ 				if (!pv->unlocked && touch_unlock_px &&
+@@ -1844,6 +1979,7 @@ static void nvt_report_contacts(struct nvt_data *ts, struct nvt_contact *cur,
+ 				     abs(cur[i].y - pv->ay) > (int)touch_unlock_px)) {
+ 					pv->unlocked = true;
+ 					unlock_count++;
++					unlock_dist_count++;
+ 				}
+ 
+ 				if (!pv->unlocked && touch_smooth_div > 1) {
+@@ -1858,6 +1994,36 @@ static void nvt_report_contacts(struct nvt_data *ts, struct nvt_contact *cur,
+ 				cur[i].ax = pv->ax;
+ 				cur[i].ay = pv->ay;
+ 				cur[i].unlocked = pv->unlocked;
++				cur[i].fast = pv->fast;
++				cur[i].fdirx = pv->fdirx;
++				cur[i].fdiry = pv->fdiry;
++
++				/*
++				 * 记下这一帧走了多远，供丢触点时外推用。用
++				 * 原始质心算（不受限速影响），再夹到 ±2 节点，
++				 * 否则单帧 argmax 跳变会被当成「在飞」。
++				 */
++				cur[i].vrow = cur[i].row - pv->row;
++				cur[i].vcol = cur[i].col - pv->col;
++				if (cur[i].vrow > 32)
++					cur[i].vrow = 32;
++				else if (cur[i].vrow < -32)
++					cur[i].vrow = -32;
++				if (cur[i].vcol > 32)
++					cur[i].vcol = 32;
++				else if (cur[i].vcol < -32)
++					cur[i].vcol = -32;
++
++				/*
++				 * 外推的速度用「没被跳变污染」的那份：如果这
++				 * 一帧的质心跳得比上一帧猛得多，说明是 argmax
++				 * 换电极，不是手指在加速，速度保持原值。
++				 */
++				if (abs(cur[i].vrow) + abs(cur[i].vcol) >
++				    abs(pv->vrow) + abs(pv->vcol) + 12) {
++					cur[i].vrow = pv->vrow;
++					cur[i].vcol = pv->vcol;
++				}
+ 			}
+ 			cur[i].rx = raw_x;
+ 			cur[i].ry = raw_y;
+@@ -1869,6 +2035,9 @@ static void nvt_report_contacts(struct nvt_data *ts, struct nvt_contact *cur,
+ 			cur[i].rx = raw_x;
+ 			cur[i].ry = raw_y;
+ 			cur[i].unlocked = false;
++			cur[i].fast = 0;
++			cur[i].fdirx = 0;
++			cur[i].fdiry = 0;
+ 		}
+ 
+ 		input_mt_slot(ts->input, j);
+@@ -2035,8 +2204,38 @@ void nvt_process_frame(struct nvt_data *ts)
+ 		if (ts->touch_hold < touch_hold_frames) {
+ 			ts->touch_hold++;
+ 			for (i = 0; i < NVT_MAX_TOUCH; i++) {
+-				if (ts->prev[i].used)
+-					contacts[count++] = ts->prev[i];
++				struct nvt_contact *pv;
++
++				if (!ts->prev[i].used)
++					continue;
++
++				pv = &ts->prev[i];
++				contacts[count] = *pv;
++
++				/*
++				 * 按最后速度外推（见 touch_predict）：把「丢帧就
++				 * 把位置冻住」换成「继续往前走」。冻结会让手指在
++				 * 屏幕上明明还在动、指针却停 40 ms，然后突然跳上
++				 * 去——这正是「不丝滑」的来源，也是华为 TSA 里
++				 * 「line connection」要解决的问题。
++				 *
++				 * row/col 是 1/16 节点，单帧位移已夹在 ±2 节点，
++				 * 累计外推再夹到 ±3 节点，避免真抬手时冲出去。
++				 */
++				if (touch_predict && (pv->vrow || pv->vcol)) {
++					int n = (int)ts->touch_hold;
++					int dr = clamp(pv->vrow * n, -48, 48);
++					int dc = clamp(pv->vcol * n, -48, 48);
++
++					contacts[count].row =
++						clamp(pv->row + dr, 0,
++						      (NVT_ROWS - 1) * 16);
++					contacts[count].col =
++						clamp(pv->col + dc, 0,
++						      (NVT_COLS - 1) * 16);
++					predict_frames++;
++				}
++				count++;
+ 			}
+ 		}
+ 	} else {
+diff --git a/drivers/input/touchscreen/novatek-n9z.h b/drivers/input/touchscreen/novatek-n9z.h
+index f28ac9e..8d19ebd 100644
+--- a/drivers/input/touchscreen/novatek-n9z.h
++++ b/drivers/input/touchscreen/novatek-n9z.h
+@@ -217,6 +217,22 @@ struct nvt_contact {
+ 	 */
+ 	int major_axis;
+ 	int axis_ratio;
++	/*
++	 * 上一帧的坐标增量（1/16 节点/帧）。整帧丢触点时按它外推，
++	 * 而不是把位置冻在原地 —— 见 touch_predict。
++	 */
++	int vrow;
++	int vcol;
++	/*
++	 * 速度解锁的连续帧判据（见 touch_unlock_speed）。
++	 *
++	 * 单帧超速不足以说明手指在滑动：新触点稳定过程、argmax 换电极、
++	 * 抬笔前的残尾都会让单帧位移突然变大，而下一帧往往又跳回来。
++	 * 所以要求「连续两帧同向超速」—— 抖动是来回的，真滑动是单向的。
++	 */
++	u8 fast;	/* 已经连续单向超速的帧数 */
++	s8 fdirx;	/* 上一帧超速的位移方向，-1/0/+1 */
++	s8 fdiry;
+ };
+ 
+ struct nvt_fw_seg {

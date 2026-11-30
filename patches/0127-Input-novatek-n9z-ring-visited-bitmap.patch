@@ -1,0 +1,93 @@
+From c6171c7ff4a1fb25465ce24fd2ada120cd2f675e Mon Sep 17 00:00:00 2001
+From: lreykawn <lreykawn@localhost>
+Date: Mon, 30 Nov 2026 07:02:14 +0800
+Subject: [PATCH] =?UTF-8?q?Input:=20novatek-n9z=20-=20=E5=A4=96=E7=8E=AF?=
+ =?UTF-8?q?=E5=88=A4=E6=8D=AE=E6=94=B9=E7=94=A8=20visited=20=E4=BD=8D?=
+ =?UTF-8?q?=E5=9B=BE=EF=BC=8C=E5=88=AB=E5=86=8D=E6=8B=BF=E5=B9=85=E5=BA=A6?=
+ =?UTF-8?q?=E7=8C=9C=E6=88=90=E5=91=98?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+用户问「0126 那个连通域外环是不是笔的小 bug」。不是笔的，是判「小面积块
+是真手指还是基线坏点」的那条判据，和 0125/0126 的幽灵触点同一族。
+
+原实现：
+	if (ts->delta[nidx] > grow) continue;   /* 当作本块成员跳过 */
+
+这条在两个地方都错，而且错的方向一致 —— 把**环外**节点当成成员跳过：
+
+1. 生长门限 grow(=threshold_low=200) 已经把整条带肩吃进连通域，环外本来
+   就不该有超过 200 的节点，判据等于自我实现，没有信息量；
+2. grow_radius=2 会截断生长深度，深度 2 以外的邻居即使 delta 远高于 grow
+   **也没有**被 set_bit 标记，它们恰恰是最该被看见的「近邻余量」，却被
+   `d > grow` 跳过了。
+
+两者叠加：ring_max 只统计到一圈静置噪声（±30），恒小于 need(150)，判据
+几乎恒真 → 面积 ≤4 的真实轻触会被当成坏点丢掉，体感是「轻轻点一下没反应」。
+这正是用户从 0126 之后一直说的那种感觉。
+
+改法：生长时本来就 set_bit(nidx, visited)，成员关系有现成答案，直接用
+test_bit 判，grow 参数删掉。改完语义才和注释里写的「簇外一圈」一致：
+
+  坏点簇：成员被标记，簇外全是 ±30 静置噪声 → ring≈30 < 150 → 仍丢弃
+  真实轻点：外环有几十到几百的连续肩 → ring≥150 → 放行
+
+验收（部署 8a0b4d04 后）：静置 60 s hist_finger/noise_dropped/weak_holds
+全 0、trace 零数据行；参数 threshold=300 / threshold_low=200 /
+grow_radius=2 / press_confirm=2 全部落实。
+---
+ drivers/input/touchscreen/novatek-n9z-afe.c | 21 +++++++++++++++------
+ 1 file changed, 15 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/input/touchscreen/novatek-n9z-afe.c b/drivers/input/touchscreen/novatek-n9z-afe.c
+index 7104248..91ec1d8 100644
+--- a/drivers/input/touchscreen/novatek-n9z-afe.c
++++ b/drivers/input/touchscreen/novatek-n9z-afe.c
+@@ -821,10 +821,19 @@ static bool nvt_weak_isolated(struct nvt_data *ts, int idx)
+  * 几十到几百的余量；坏点簇是「几个尖峰 + 一圈静置噪声」，簇外一圈
+  * 全在 ±30 以内。所以判据必须是「簇外环」，而不是「某个节点的邻域」。
+  *
+- * grow 是本次生长的低门限：delta 大于它的节点一定属于本块（已标记或
+- * 即将标记），跳过它们就只剩真正的环外节点。
++ * 成员判定必须用 ts->visited（生长时已经标记），不能用幅度猜。
++ *
++ * 2026-11-30 修正：这里原本写的是「delta > grow 就算本块成员，跳过」，
++ * 那条规则在两种情况下都会错，而且错的方向是「把环外节点当成成员跳过」：
++ *   1. 生长门限 grow(=threshold_low, 200) 已经把整条带肩吃进连通域，
++ *      环外本来就不该有超过 200 的节点 —— 判据等于没写；
++ *   2. grow_radius 截断深度后，delta 仍大于 grow 的节点**没有**被标记，
++ *      它们恰恰是最该被看见的「近邻余量」，却被当成成员跳过了。
++ * 两者叠加的结果：ring_max 只统计到一圈静置噪声（±30），恒小于
++ * need(=150)，判据几乎恒真 —— 小面积真实轻触会被当成坏点丢掉，
++ * 体感是「轻轻点一下没反应」。改用 visited 之后语义才和注释一致。
+  */
+-static int nvt_blob_ring_max(struct nvt_data *ts, int tail, int grow)
++static int nvt_blob_ring_max(struct nvt_data *ts, int tail)
+ {
+ 	int ring_max = 0;
+ 	int k;
+@@ -848,9 +857,9 @@ static int nvt_blob_ring_max(struct nvt_data *ts, int tail, int grow)
+ 				nidx = nr * NVT_COLS + nc;
+ 				if (nidx >= NVT_FRAME_NODES)
+ 					continue;
+-				d = ts->delta[nidx];
+-				if (d > grow)
++				if (test_bit(nidx, ts->visited))
+ 					continue;	/* 本块成员，不算环外 */
++				d = ts->delta[nidx];
+ 				if (d > ring_max)
+ 					ring_max = d;
+ 			}
+@@ -1854,7 +1863,7 @@ static int nvt_scan_contacts(struct nvt_data *ts, struct nvt_contact *out)
+ 
+ 			if (need < (int)threshold / 2)
+ 				need = (int)threshold / 2;
+-			ring = nvt_blob_ring_max(ts, tail, grow);
++			ring = nvt_blob_ring_max(ts, tail);
+ 			if (ring < need) {
+ 				noise_dropped++;
+ 				dev_dbg_ratelimited(&ts->spi->dev,
+-- 
+2.53.0
+

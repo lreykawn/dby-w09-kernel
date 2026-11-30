@@ -1,0 +1,216 @@
+From 35a3214d1577447f0b7667c193b929d2ddc14dd7 Mon Sep 17 00:00:00 2001
+From: lreykawn <lreykawn@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 19:36:33 +0800
+Subject: [PATCH] =?UTF-8?q?Input:=20novatek-n9z=20-=20=E6=96=B0=E8=A7=A6?=
+ =?UTF-8?q?=E7=82=B9=E5=89=8D=E4=B8=A4=E5=B8=A7=E7=9A=84=E8=B4=A8=E5=BF=83?=
+ =?UTF-8?q?=E4=B8=8D=E4=B8=8A=E6=8A=A5?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+0123 冻结了抬指段的漂移之后，用户仍报「点击识别不准确」，落点偏 2~3 mm。
+
+把 17 次点击的逐帧坐标拉出来，以每次点击的稳态质心（去掉首两帧和末两帧
+后的中位数）为基准，量前几帧偏多远：
+
+  frame0  最大 23.0 px  中位 6.0 px   误差 <=6 px 的  9/17
+  frame1  最大 21.4 px  中位 4.3 px   误差 <=6 px 的 12/17
+  frame2  最大  5.0 px  中位 2.5 px   误差 <=6 px 的 17/17
+  frame3  最大  3.0 px  中位 1.0 px   误差 <=6 px 的 17/17
+
+前两帧根本不能用。原因是指腹接触面积还在长，5x5 峰值窗口里通过
+threshold_low 的节点又少又偏一侧（frame0 常见 major=0、peak 只比门限高
+一点），加权质心被拽向先接触的那半边。典型一例：落点是 (856,422) 的轻触，
+第一帧报 (875,435)，偏 16.8 px；另一例稳态 (953,464)，第一帧报 (975,470)。
+
+而一次 60 ms 的点击只有 8 帧（面板 120 Hz，实测中断 120/s）。上层拿到的
+「按下位置」就是第一帧那个坏点，8 px 拖动门限一过，点击被判成拖动。
+按下位置就是点击落点，事后再纠正也回不来 —— 所以只能等质心成形了再报。
+
+新增 press_confirm（默认 2）：新触点前 N 帧只跟踪、不上报，但仍然写
+prev[] 让下一帧按 id 接上；第 N+1 帧才把该帧原始质心当按下点发出去，
+并把锚点（ax/ay）对齐到它。确认帧本身绕过限速、平滑、抬指冻结和弱帧
+保持 —— 这四个都是给「已建立跟踪的触点」用的，套在确认帧上会把坐标
+又拉回前两帧的坏点。
+
+代价是按下延迟 2 帧 ≈ 17 ms。置 press_confirm=0 立刻回到 0123 的行为。
+
+只读计数器 press_withheld 记录被压住的帧数：静置不触摸时必须不增长。
+---
+ drivers/input/touchscreen/novatek-n9z-afe.c | 94 ++++++++++++++++++++-
+ drivers/input/touchscreen/novatek-n9z.h     |  7 ++
+ 2 files changed, 97 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/input/touchscreen/novatek-n9z-afe.c b/drivers/input/touchscreen/novatek-n9z-afe.c
+index 4197a1a..535728b 100644
+--- a/drivers/input/touchscreen/novatek-n9z-afe.c
++++ b/drivers/input/touchscreen/novatek-n9z-afe.c
+@@ -507,6 +507,44 @@ static unsigned int lift_frozen;
+ module_param(lift_frozen, uint, 0444);
+ MODULE_PARM_DESC(lift_frozen, "累计因抬指而冻结坐标的帧数（只读）");
+ 
++/*
++ * 新触点质心确认（2026-11-29，用户：「现在点击识别不准确了」）。
++ *
++ * 0123 冻结了抬指段的漂移之后，点击的**落点**仍然偏 2~3 mm。拿 trace
++ * 逐段量：把每次点击的稳态质心当中位数，看前几帧偏多远 ——
++ *
++ *   frame0  最大 23.0 px  中位 6.0 px   ≤6 px 的 9/17
++ *   frame1  最大 21.4 px  中位 4.3 px  ≤6 px 的 12/17
++ *   frame2  最大  5.0 px  中位 2.5 px  ≤6 px 的 17/17
++ *   frame3  最大  3.0 px  中位 1.0 px  ≤6 px 的 17/17
++ *
++ * 也就是「新触点前两帧的质心根本不能用」。原因是指腹接触面积还在长，
++ * 5×5 峰值窗口里通过 threshold_low 的节点又少又偏一侧（frame0 常见
++ * major=0、peak 只比门限高一点），加权质心就被拽向先接触的那半边。
++ * 一次 60 ms 的点击只有 8 帧，头两帧的坏坐标直接决定上层拿到的
++ * 「按下位置」和「按下后是否移动过」—— 上层 8 px 拖动门限一过，
++ * 点击被判成拖动，体感就是「点了没点中」。
++ *
++ * 所以新触点的前 press_confirm 帧只跟踪、不上报（每条 8 ms，代价
++ * 17 ms），第 3 帧才把原始质心当按下点发出去。此时位置误差 ≤5 px，
++ * 落在拖动门限以内。不能「先按坏坐标发、后面再纠正」——按下位置就是
++ * 点击落点，纠正不回来。
++ *
++ * 这也是 240 Hz（笔）与 120 Hz（手）的差别所在：鸿蒙在固件里做触点
++ * 确认，我们只能在这一层补。
++ *
++ * 0 关闭（退回「第一帧就上报」，落点偏 2~3 mm）。
++ */
++static unsigned int press_confirm = 2;
++module_param(press_confirm, uint, 0644);
++MODULE_PARM_DESC(press_confirm,
++		 "新触点前 N 帧只跟踪不上报，等质心成形，默认 2");
++
++static unsigned int press_withheld;
++module_param(press_withheld, uint, 0444);
++MODULE_PARM_DESC(press_withheld,
++		 "累计被压住未上报的触点帧数（只读，确认帧生效即增长）");
++
+ static unsigned int unlock_count;
+ module_param(unlock_count, uint, 0444);
+ MODULE_PARM_DESC(unlock_count, "累计解锁为直通的触点数（只读，判滑动用）");
+@@ -1973,6 +2011,7 @@ static void nvt_report_contacts(struct nvt_data *ts, struct nvt_contact *cur,
+ 
+ 	for (i = 0; i < count; i++) {
+ 		int raw_x, raw_y;
++		bool cont, fresh;
+ 
+ 		j = slot_of[i];
+ 		if (j < 0)
+@@ -1981,12 +2020,48 @@ static void nvt_report_contacts(struct nvt_data *ts, struct nvt_contact *cur,
+ 		raw_x = cur[i].x;
+ 		raw_y = cur[i].y;
+ 
++		cont = ts->prev[j].used && ts->prev[j].id == cur[i].id;
++		cur[i].age = cont ? ts->prev[j].age : 0;
++		if (cont && cur[i].age < 200)
++			cur[i].age++;
++
++		/*
++		 * 新触点质心确认（见 press_confirm）：前 press_confirm 帧
++		 * 的质心偏 20 px 以上，只跟踪、不上报。仍然更新 prev，
++		 * 下一帧才能按 id 接上；同时把锚点跟到最新一帧，等真正
++		 * 上报时按下点就是成形后的位置。
++		 */
++		if (press_confirm && cur[i].age < (int)press_confirm) {
++			cur[i].x = raw_x;
++			cur[i].y = raw_y;
++			cur[i].ax = raw_x;
++			cur[i].ay = raw_y;
++			cur[i].rx = raw_x;
++			cur[i].ry = raw_y;
++			cur[i].weak = 0;
++			cur[i].unlocked = false;
++			cur[i].fast = 0;
++			cur[i].fdirx = 0;
++			cur[i].fdiry = 0;
++			cur[i].far = 0;
++			cur[i].vrow = 0;
++			cur[i].vcol = 0;
++			cur[i].press_max = cont ?
++				max(ts->prev[j].press_max, cur[i].pressure) :
++				cur[i].pressure;
++			ts->prev[j] = cur[i];
++			ts->prev[j].used = true;
++			press_withheld++;
++			continue;
++		}
++		fresh = press_confirm && cur[i].age == (int)press_confirm;
++
+ 		/*
+ 		 * 位置稳定（见 touch_smooth_div / touch_step_max /
+ 		 * weak_hold_frames）。只对「延续的触点」生效：新触点的
+ 		 * 第一帧必须用真实位置，否则点击永远落在上一指的位置上。
+ 		 */
+-		if (ts->prev[j].used && ts->prev[j].id == cur[i].id) {
++		if (cont) {
+ 			/* 本触点历史峰值，抬指判据用（见 lift_freeze） */
+ 			cur[i].press_max = max(ts->prev[j].press_max,
+ 					       cur[i].pressure);
+@@ -1998,7 +2073,8 @@ static void nvt_report_contacts(struct nvt_data *ts, struct nvt_contact *cur,
+ 			 * 把 fast/fdir 一起清零，抬指期间就永远攒不够
+ 			 * 「连续同向超速」。
+ 			 */
+-			if (lift_freeze && ts->prev[j].press_max >= 16 &&
++			if (lift_freeze && !fresh &&
++			    ts->prev[j].press_max >= 16 &&
+ 			    (s64)cur[i].pressure * 100 <
+ 			    (s64)ts->prev[j].press_max *
+ 			    (int)lift_freeze_pct) {
+@@ -2015,7 +2091,7 @@ static void nvt_report_contacts(struct nvt_data *ts, struct nvt_contact *cur,
+ 				cur[i].vrow = 0;
+ 				cur[i].vcol = 0;
+ 				lift_frozen++;
+-			} else if (!cur[i].major && weak_hold_frames &&
++			} else if (!fresh && !cur[i].major && weak_hold_frames &&
+ 			    ts->prev[j].weak < (int)weak_hold_frames) {
+ 				cur[i].x = ts->prev[j].x;
+ 				cur[i].y = ts->prev[j].y;
+@@ -2122,7 +2198,7 @@ static void nvt_report_contacts(struct nvt_data *ts, struct nvt_contact *cur,
+ 					 */
+ 					cur[i].x = raw_x;
+ 					cur[i].y = raw_y;
+-				} else if (!pv->unlocked) {
++				} else if (!pv->unlocked && !fresh) {
+ 					/*
+ 					 * 只在未解锁时限速。解锁之后一律
+ 					 * 直通：解锁本身就是「确认在滑动」，
+@@ -2217,6 +2293,16 @@ static void nvt_report_contacts(struct nvt_data *ts, struct nvt_contact *cur,
+ 			cur[i].far = 0;
+ 		}
+ 
++		/*
++		 * 确认帧之后的第一次上报：按下点就是这一帧的原始质心。
++		 * 前 press_confirm 帧里的坐标全是坏点，锚点不能从那里继承，
++		 * 否则「离按下点有多远」的判据一开始就歪了 20 px。
++		 */
++		if (fresh) {
++			cur[i].ax = cur[i].x;
++			cur[i].ay = cur[i].y;
++		}
++
+ 		input_mt_slot(ts->input, j);
+ 		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
+ 		input_report_abs(ts->input, ABS_MT_POSITION_X, cur[i].x);
+diff --git a/drivers/input/touchscreen/novatek-n9z.h b/drivers/input/touchscreen/novatek-n9z.h
+index 67ea747..837dec6 100644
+--- a/drivers/input/touchscreen/novatek-n9z.h
++++ b/drivers/input/touchscreen/novatek-n9z.h
+@@ -239,6 +239,13 @@ struct nvt_contact {
+ 	 * 假跳变下一帧会跳回来，计数立刻归零。
+ 	 */
+ 	u8 far;
++	/*
++	 * 本触点已经存在了几帧（新触点为 0）。前 press_confirm 帧的质心
++	 * 还没成形 —— 指腹接触面积在长，5×5 峰值窗口里参与加权的节点
++	 * 又少又偏一侧，质心偏差实测最大 23 px，第 3 帧才收进 5 px。
++	 * 这段时间只跟踪、不上报（见 press_confirm）。
++	 */
++	u8 age;
+ 	/*
+ 	 * 本触点见过的最大 pressure（= peak/16）。抬指判据用：压力相对
+ 	 * 历史峰值跌掉一定比例就认定在抬起，此时质心漂移不是手指在动。
+-- 
+2.53.0
+

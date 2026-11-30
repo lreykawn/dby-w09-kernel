@@ -1,0 +1,217 @@
+From b00f8e64afbae2ea5c97ac1d88952cfef5c52223 Mon Sep 17 00:00:00 2001
+From: lreykawn <lreykawn@localhost>
+Date: Mon, 30 Nov 2026 06:22:41 +0800
+Subject: [PATCH] =?UTF-8?q?Input:=20novatek-n9z=20-=20=E5=9D=8F=E7=82=B9?=
+ =?UTF-8?q?=E6=88=90=E7=B0=87=E4=B9=9F=E8=A6=81=E8=83=BD=E8=87=AA=E6=84=88?=
+ =?UTF-8?q?=EF=BC=8C=E5=B0=8F=E9=9D=A2=E7=A7=AF=E6=8C=89=E5=A4=96=E7=8E=AF?=
+ =?UTF-8?q?=E6=A2=AF=E5=BA=A6=E5=90=A6=E6=8E=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+用户报「现在手触体感更烂了」。先按老规矩查静置，而不是猜：
+hist_finger 静置 +416/s、trace 里 n 恒为 3、坐标死钉 (946,435)、
+压力 39~41 —— 幽灵触点第三次复发，而且比 0125 修之前还密。
+
+dump_blob 抓到剖面，这次是一列三个，不是一个：
+
+  (r=6, c=20) 675   (r=7, c=20) 656   (r=8, c=20) 661
+  三者上下相邻，邻域其余 20+ 个节点全在 -31..+27
+
+0125 的判据是「3×3 邻域里有没有像样梯度」。这三个互为邻居，每个都被
+对方「作证」成非孤立 → weak_run 永远攒不满 120 帧 → 基线永久冻结 →
+每帧吐 3 个面积 2~3、压力 40 的假触点，占死 primary slot。
+
+后果不只是假触点：那三个节点的基线被抬到 660 附近，手指真按到这一片
+时信号被白扣 660，压力/面积都偏低 —— 局部「按了没反应」。这就是「体感
+更烂」的直接来源。
+
+两处改：
+
+1. nvt_weak_isolated() 从「邻域有 >= 1 个像样节点就算非孤立」改成
+   「至少 3 个」。与 0125 注释里的物理事实一致：真实触点中心节点的邻域
+   里同量级邻点 4~8 个，坏点簇里每个节点最多只有 2 个同族邻居。
+   轻点第一帧邻域可能只有 1~2 个，但轻点撑不到 120 帧就抬了，不会被吃。
+
+2. 扫描时的物理否决不再要求 seed_n == 1（那只能覆盖单点），改成
+   「area <= 4 且整块外环没有梯度」。新增 nvt_blob_ring_max()：看的是
+   连通域外一圈（delta <= grow 的邻居）而不是某个节点的 3×3 —— 这才
+   能把「几个尖峰 + 一圈噪声」和「里高外低且连续」分开。门限沿用
+   max(threshold/2, peak/8)。
+
+验证（部署 f2028a17 后）：
+  静置 40 s     hist_finger +0，noise_dropped +0，trace 零数据行
+  静置 10 min   hist_finger 510（两次 burst，各约 2 s），noise_dropped 31
+  对比修复前    hist_finger +416/s ≈ 10 分钟 25 万
+
+即：常驻假触点彻底消失，还剩偶发的 AFE 瞬态 burst（面积 8~32、压力
+60~70、每 0.6 s 一批、沿屏幕上部一条带漂移）。这一族面积 > 4 绕过了
+上面的否决，还没治 —— 需要再拿一次剖面才能定判据。
+---
+ drivers/input/touchscreen/novatek-n9z-afe.c | 125 ++++++++++++++++----
+ 1 file changed, 103 insertions(+), 22 deletions(-)
+
+diff --git a/drivers/input/touchscreen/novatek-n9z-afe.c b/drivers/input/touchscreen/novatek-n9z-afe.c
+index 8ff8e16..7104248 100644
+--- a/drivers/input/touchscreen/novatek-n9z-afe.c
++++ b/drivers/input/touchscreen/novatek-n9z-afe.c
+@@ -761,12 +761,26 @@ MODULE_PARM_DESC(palm_ref,
+  *     且跟着 threshold 自动缩放，换面板不用重新标定；
+  *   - 自身/8 保证重压时（峰 5000、需要 625）不会被邻点几十的差值蒙过去；
+  *   - 真实轻点（峰 350、邻域 250）与笔尖（峰 1500、邻域 600+）都远在门限之上。
++ *
++ * 2026-11-30 第二次修正：从「邻域有 1 个像样节点就算非孤立」改成「至少
++ * 3 个」。坏点会成簇：实测 (r=6..8, c=20) 一列三个、delta 675/656/661，
++ * 每个的 3×3 邻域里都恰好有另外两个自己人 → 老判据 cnt>=1 全部放行，
++ * weak_run 永远攒不满 120 帧，基线永久冻结。
++ *
++ * 后果不只是假触点：那三个节点的基线被抬到 660 附近，用户手指真按到
++ * 这一片时信号被白扣 660，压力/面积都偏低 —— 局部「按了没反应」。
++ * 所以必须让它自愈。
++ *
++ * 「至少 3 个」与 0125 注释里的物理事实一致：真实触点压玻璃至少激发
++ * 3~4 个节点，中心节点的邻域里同量级邻点通常 4~8 个；坏点簇里每个
++ * 节点最多只有 2 个同族邻居（上下或左右）。轻点第一帧邻域可能只有
++ * 1~2 个，但轻点撑不到 120 帧就抬了，不会真的被吃进基线。
+  */
+ static bool nvt_weak_isolated(struct nvt_data *ts, int idx)
+ {
+ 	int row = idx / NVT_COLS;
+ 	int col = idx % NVT_COLS;
+-	int nb_max = 0;
++	int nb_n = 0;
+ 	int need = ts->delta[idx] / 8;
+ 	int r, c;
+ 
+@@ -784,11 +798,66 @@ static bool nvt_weak_isolated(struct nvt_data *ts, int idx)
+ 			nidx = r * NVT_COLS + c;
+ 			if (nidx >= NVT_FRAME_NODES)
+ 				continue;
+-			if (ts->delta[nidx] > nb_max)
+-				nb_max = ts->delta[nidx];
++			if (ts->delta[nidx] >= need)
++				nb_n++;
+ 		}
+ 	}
+-	return nb_max < need;
++	return nb_n < 3;
++}
++
++/*
++ * 整块连通域「外环」的最高幅度。只读 ts->delta 与 ts->stack，必须在
++ * nvt_scan_contacts() 刚生长完、stack 还没被下一块覆盖时调用。
++ *
++ * 为什么需要它（2026-11-30 第二次复发）：
++ *
++ * 0125 的 3×3 判据假设「邻域里有像样梯度 = 真实触点」。但坏点会成簇 ——
++ * 实测静置时 (r=6..8, c=20) 是一列三个坏点，delta 675/656/661，彼此的
++ * 3×3 邻域里都有对方（600+），于是每个都被判成「非孤立」，weak_run 永远
++ * 攒不满，基线永久冻结，每帧吐 3 个面积 2~3、压力 40 的假触点，占死
++ * primary slot。hist_finger 静置 +416/s（比 0125 之前还高）。
++ *
++ * 物理上真实触点的剖面是「里高外低且连续衰减」，簇外一圈必然还有
++ * 几十到几百的余量；坏点簇是「几个尖峰 + 一圈静置噪声」，簇外一圈
++ * 全在 ±30 以内。所以判据必须是「簇外环」，而不是「某个节点的邻域」。
++ *
++ * grow 是本次生长的低门限：delta 大于它的节点一定属于本块（已标记或
++ * 即将标记），跳过它们就只剩真正的环外节点。
++ */
++static int nvt_blob_ring_max(struct nvt_data *ts, int tail, int grow)
++{
++	int ring_max = 0;
++	int k;
++
++	for (k = 0; k < tail; k++) {
++		int idx = ts->stack[k] & NVT_STACK_IDX_MASK;
++		int row = idx / NVT_COLS;
++		int col = idx % NVT_COLS;
++		int dr, dc;
++
++		for (dr = -1; dr <= 1; dr++) {
++			for (dc = -1; dc <= 1; dc++) {
++				int nr = row + dr;
++				int nc = col + dc;
++				int nidx;
++				int d;
++
++				if (nr < 0 || nr >= NVT_ROWS ||
++				    nc < 0 || nc >= NVT_COLS)
++					continue;
++				nidx = nr * NVT_COLS + nc;
++				if (nidx >= NVT_FRAME_NODES)
++					continue;
++				d = ts->delta[nidx];
++				if (d > grow)
++					continue;	/* 本块成员，不算环外 */
++				if (d > ring_max)
++					ring_max = d;
++			}
++		}
++	}
++
++	return ring_max;
+ }
+ 
+ static unsigned int noise_dropped;
+@@ -1760,28 +1829,40 @@ static int nvt_scan_contacts(struct nvt_data *ts, struct nvt_contact *out)
+ 		}
+ 
+ 		/*
+-		 * 物理否决：单节点 + 邻域无梯度 = 基线坏点，一律丢。
++		 * 物理否决：小面积 + 整块外环没有梯度 = 基线坏点，一律丢。
+ 		 *
+-		 * 上面 noise_area 只管阵列最外一圈，内部单节点全放行 —— 那条
+-		 * 规则是为「真实轻点偶发只过 1 个节点」留的活路，不能收。
+-		 * 但真实轻点的邻域里仍有 200+ 的梯度（剖面平滑），而坏点的
+-		 * 邻域是 ±50 噪声，两者用 nvt_weak_isolated() 一刀切开，
+-		 * 就不必再靠位置区分。
++		 * 上面 noise_area 只管阵列最外一圈，内部小面积全放行 —— 那条
++		 * 规则是为「真实轻点偶发只过 1~3 个节点」留的活路，不能收。
++		 * 用「外环」而不是「某节点的 3×3 邻域」，是因为坏点会成簇。
+ 		 *
+-		 * 2026-11-30 实测：内部节点 (r=4 c=5) 的 delta 常在 593~624
+-		 * 抖动、邻域全在 -49~+30。这类点占住 primary touch slot 之后
+-		 * 真实手指只能当第二指，GTK 弹窗按 pointer 位置判行，点击就
+-		 * 落到隔壁行 —— 表现是「点 1 分钟选中了别的分钟」。
++		 * 2026-11-30 两次复发：
++		 *   第一次 (r=4 c=5) 单节点，delta 593~624，邻域 -49~+30；
++		 *   第二次 (r=6..8 c=20) 一列三个，delta 675/656/661，彼此的
++		 *     3×3 邻域里有对方，0125 的「邻域有梯度」判据全被绕开，
++		 *     weak_run 攒不满 → 基线永久冻结 → 每帧吐 3 个面积 2~3、
++		 *     压力 40 的假触点，占死 primary slot，真实手指成第二指。
++		 *     静置 hist_finger +416/s，比 0125 之前还高。
+ 		 *
+-		 * 这一条是兜底：即使基线自愈还在攒 weak_isolated_frames，
+-		 * 坏点也不会被送进 libinput 去占 slot。
++		 * 真实触点剖面「里高外低且连续」，簇外一圈还有几十到几百；
++		 * 坏点簇是「几个尖峰 + 一圈静置噪声」，簇外一圈全在 ±30 内。
++		 * 门限沿用 0125 的 max(threshold/2, peak/8)：对轻点（峰 350、
++		 * 外环 250）和笔尖（峰 1500、外环 600+）都远不触发。
+ 		 */
+-		if (seed_n == 1 && nvt_weak_isolated(ts, peak_idx)) {
+-			noise_dropped++;
+-			dev_dbg_ratelimited(&ts->spi->dev,
+-					    "drop isolated node r=%d c=%d peak=%d（累计 %u）\n",
+-					    row_node, col_node, peak, noise_dropped);
+-			continue;
++		if (area <= 4) {
++			int need = peak / 8;
++			int ring;
++
++			if (need < (int)threshold / 2)
++				need = (int)threshold / 2;
++			ring = nvt_blob_ring_max(ts, tail, grow);
++			if (ring < need) {
++				noise_dropped++;
++				dev_dbg_ratelimited(&ts->spi->dev,
++						    "drop isolated blob r=%d c=%d area=%d peak=%d ring=%d（累计 %u）\n",
++						    row_node, col_node, area, peak,
++						    ring, noise_dropped);
++				continue;
++			}
+ 		}
+ 
+ 		/* 只统计「过了噪声门」的真实区域，便于看清手指与手掌的分布 */
+-- 
+2.53.0
+

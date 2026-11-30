@@ -1,0 +1,181 @@
+From a7bbccd0b4169dfbd9c97117f0d036bf13623a3b Mon Sep 17 00:00:00 2001
+From: lreykawn <lreykawn@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 19:24:22 +0800
+Subject: [PATCH] =?UTF-8?q?Input:=20novatek-n9z=20-=20=E6=8A=AC=E6=8C=87?=
+ =?UTF-8?q?=E6=97=B6=E7=9A=84=E8=B4=A8=E5=BF=83=E6=BC=82=E7=A7=BB=E4=B8=8D?=
+ =?UTF-8?q?=E5=86=8D=E8=A2=AB=E5=BD=93=E6=88=90=E6=89=8B=E6=8C=87=E5=9C=A8?=
+ =?UTF-8?q?=E5=8A=A8?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+用户：「现在点击识别不准确了」。这是 0122 的回归。
+
+0122 把速度解锁从「双轴同向」放宽成「主轴同向」，又让解锁后一律直通
+（不限速、不平滑）。抬指时接触面积收缩，5×5 峰值窗口里参与二次方加权的
+节点越来越少、分布还偏向一侧，质心就朝剩下的节点漂 —— 实测一次 100 ms
+的轻触：前 60 ms 坐标一个像素不动，最后 3 帧跑了 110~120 px（单帧最多
+82 px）；同一时刻 peak 从 76 掉到 41（=656 原始值），major 从 24 掉到 8。
+
+这种单轴、同向、两三帧的漂移正好凑成「连续两帧同向超速」，于是解锁、
+直通、原样进上层。上层看到手指按下之后指针移动了上百 px，8 px 拖动门限
+一过，点击就被判成拖动：体感就是「点了没点中 / 点了没反应」。
+
+判据：本触点的 pressure 相对历史峰值跌掉 lift_freeze_pct(65)% 以上，就
+认定在抬指。此时坐标冻结在上一帧、fast/fdir 清零（抬指期间永远攒不够
+连续同向超速）、vrow/vcol 归零（不参与外推）。
+
+65% 而不是 70%：正常按压时 pressure 在 54~88 之间自然波动（±20%），65%
+不会被这点波动误触，而实测的抬指帧（76→49、85→49、79→49、81→44、
+70→41）全部落在 65% 以下。
+
+实测（同一块屏，改前/改后）：
+  点击段总位移        14~120 px  →  1~13 px
+  抬指最后一帧跳变    82 px      →  0
+  快滑段总位移        380~944 px →  380~944 px（不受影响）
+  静置 20 s 计数器    三个全零增长
+
+顺带修掉 step_clamped 上方那段描述「解锁后放宽到 ×2」的过时注释 ——
+那套行为 0122 已经删了，注释留着只会误导下次调参。
+---
+ drivers/input/touchscreen/novatek-n9z-afe.c | 83 ++++++++++++++++++---
+ drivers/input/touchscreen/novatek-n9z.h     |  6 ++
+ 2 files changed, 80 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/input/touchscreen/novatek-n9z-afe.c b/drivers/input/touchscreen/novatek-n9z-afe.c
+index 6d73f94..4197a1a 100644
+--- a/drivers/input/touchscreen/novatek-n9z-afe.c
++++ b/drivers/input/touchscreen/novatek-n9z-afe.c
+@@ -443,16 +443,15 @@ MODULE_PARM_DESC(touch_step_max,
+ 		 "未解锁时每帧最大变化 px，防单帧跳变，0 关闭。解锁后一律直通");
+ 
+ /*
+- * 解锁之后仍然限速，但放宽到 touch_step_max × 2。
++ * 被 touch_step_max 限速的累计帧数（只读，供调参对照）。
+  *
+- * 以前限速只作用于未解锁的触点，理由是「真滑动解锁后必须直通，否则快速
+- * 甩动会被拖慢」。前半句对，后半句是错的：120 Hz 下 touch_step_max 20
+- * px/帧 = 2400 px/s，而实测 motion_max = 70（1/16 节点，约 227 px）——
+- * 逐帧 argmax 跳到远处电极这种事**在滑动过程中照样发生**，一解锁就直通，
+- * 屏幕上就是隔几帧猛跳一次，这才是「滑动卡顿」的直接来源。24 日那轮把
+- * 它归到 hover 上，只治了笔、没治手。
++ * 2026-11-29 之前这里还写着「解锁之后放宽到 touch_step_max × 2」，那套
++ * 行为已在 0122 删掉：解锁后一律直通。留着 40 px 上限的后果是快滑被压成
++ * 1/9（实测 370 px/帧 → 40），上层判成点击。现在这个计数器只统计
++ * 「未解锁阶段被限速」的帧，值越大说明触点越长期停在解锁前状态。
+  *
+- * 40 px/帧 = 4800 px/s，真人手指到不了，所以限速只砍跳变、不砍操作。
++ * px/帧 @120 Hz 的换算：20 px ≈ 2400 px/s，真人慢滑到不了，所以限速
++ * 只砍单帧跳变、不砍操作。
+  */
+ static unsigned int step_clamped;
+ module_param(step_clamped, uint, 0444);
+@@ -471,6 +470,43 @@ static unsigned int weak_holds;
+ module_param(weak_holds, uint, 0444);
+ MODULE_PARM_DESC(weak_holds, "累计被残尾保持按平的帧数（只读）");
+ 
++/*
++ * 抬指冻结（2026-11-29）。
++ *
++ * 手指离开玻璃时接触面积收缩，5×5 峰值窗口（centroid_radius=2）里
++ * 参与二次方加权的节点越来越少、分布还偏向一侧，质心就朝剩下的
++ * 节点漂。实测一次 100 ms 的轻触：前 60 ms 坐标一个像素不动，
++ * 最后 3 帧却跑了 110~120 px（单帧最多 82 px）；同一时刻 peak 从
++ * 76 掉到 41（=656 原始值），major 从 24 掉到 8。
++ *
++ * 这些位移不是手指在动。而 0122 把速度解锁从「双轴同向」放宽成
++ * 「主轴同向」，又让解锁后完全直通（不限速、不平滑），于是抬指
++ * 漂移正好凑成「连续两帧同向超速」—— 解锁、直通、原样进上层。
++ * 上层看到手指按下之后指针移动了上百 px，8 px 拖动门限一过，
++ * 点击就被判成拖动：体感就是「点了没点中 / 点了没反应」。
++ *
++ * 判据：本触点的 pressure 相对历史峰值跌掉 lift_freeze_pct 以上，
++ * 就是在抬指。此时坐标冻结在上一帧、解锁状态清零、不外推。
++ *
++ * 65% 而不是 70%：正常按压时 pressure 在 54~88 之间自然波动（±20%），
++ * 65% 不会被这点波动误触，而实测的抬指帧（76→49、85→49、79→49、
++ * 81→44、70→41）全部落在 65% 以下。压力缓慢放松（不是抬起）时也会
++ * 冻结，对点击无害 —— 点击本来就不需要移动。
++ */
++static unsigned int lift_freeze = 1;
++module_param(lift_freeze, uint, 0644);
++MODULE_PARM_DESC(lift_freeze,
++		 "抬指段（压力跌过 lift_freeze_pct）冻结坐标并禁止解锁，0 关闭");
++
++static unsigned int lift_freeze_pct = 65;
++module_param(lift_freeze_pct, uint, 0644);
++MODULE_PARM_DESC(lift_freeze_pct,
++		 "pressure 跌到本触点峰值的百分之几以下认定在抬指，默认 65");
++
++static unsigned int lift_frozen;
++module_param(lift_frozen, uint, 0444);
++MODULE_PARM_DESC(lift_frozen, "累计因抬指而冻结坐标的帧数（只读）");
++
+ static unsigned int unlock_count;
+ module_param(unlock_count, uint, 0444);
+ MODULE_PARM_DESC(unlock_count, "累计解锁为直通的触点数（只读，判滑动用）");
+@@ -1951,7 +1987,35 @@ static void nvt_report_contacts(struct nvt_data *ts, struct nvt_contact *cur,
+ 		 * 第一帧必须用真实位置，否则点击永远落在上一指的位置上。
+ 		 */
+ 		if (ts->prev[j].used && ts->prev[j].id == cur[i].id) {
+-			if (!cur[i].major && weak_hold_frames &&
++			/* 本触点历史峰值，抬指判据用（见 lift_freeze） */
++			cur[i].press_max = max(ts->prev[j].press_max,
++					       cur[i].pressure);
++
++			/*
++			 * 抬指冻结必须排在 weak_hold 和解锁之前：
++			 * 压力已经在跌，这一帧的 raw 坐标无论多规整
++			 * 都不可信，既不能拿来解锁，也不能拿来做外推。
++			 * 把 fast/fdir 一起清零，抬指期间就永远攒不够
++			 * 「连续同向超速」。
++			 */
++			if (lift_freeze && ts->prev[j].press_max >= 16 &&
++			    (s64)cur[i].pressure * 100 <
++			    (s64)ts->prev[j].press_max *
++			    (int)lift_freeze_pct) {
++				cur[i].x = ts->prev[j].x;
++				cur[i].y = ts->prev[j].y;
++				cur[i].ax = ts->prev[j].ax;
++				cur[i].ay = ts->prev[j].ay;
++				cur[i].weak = 0;
++				cur[i].unlocked = ts->prev[j].unlocked;
++				cur[i].fast = 0;
++				cur[i].fdirx = 0;
++				cur[i].fdiry = 0;
++				cur[i].far = ts->prev[j].far;
++				cur[i].vrow = 0;
++				cur[i].vcol = 0;
++				lift_frozen++;
++			} else if (!cur[i].major && weak_hold_frames &&
+ 			    ts->prev[j].weak < (int)weak_hold_frames) {
+ 				cur[i].x = ts->prev[j].x;
+ 				cur[i].y = ts->prev[j].y;
+@@ -2141,6 +2205,7 @@ static void nvt_report_contacts(struct nvt_data *ts, struct nvt_contact *cur,
+ 		} else {
+ 			/* 新触点：锚点＝原始落点，不进平滑 */
+ 			cur[i].weak = 0;
++			cur[i].press_max = cur[i].pressure;
+ 			cur[i].ax = cur[i].x;
+ 			cur[i].ay = cur[i].y;
+ 			cur[i].rx = raw_x;
+diff --git a/drivers/input/touchscreen/novatek-n9z.h b/drivers/input/touchscreen/novatek-n9z.h
+index 989b862..67ea747 100644
+--- a/drivers/input/touchscreen/novatek-n9z.h
++++ b/drivers/input/touchscreen/novatek-n9z.h
+@@ -239,6 +239,12 @@ struct nvt_contact {
+ 	 * 假跳变下一帧会跳回来，计数立刻归零。
+ 	 */
+ 	u8 far;
++	/*
++	 * 本触点见过的最大 pressure（= peak/16）。抬指判据用：压力相对
++	 * 历史峰值跌掉一定比例就认定在抬起，此时质心漂移不是手指在动。
++	 * 见 lift_freeze。
++	 */
++	int press_max;
+ };
+ 
+ struct nvt_fw_seg {
+-- 
+2.53.0
+

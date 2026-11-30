@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lreykawn <lreykawn@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 17:29:35 +0800
+Subject: [PATCH] media: venus: print firmware version, raise the EOS
+ null-buffer bound
+
+The EOS null buffer address (0 vs 0xdeadb000) is chosen by comparing
+the firmware revision against a threshold. On this unit the firmware
+reports a revision above the upstream 1.0.87 cutoff but still needs the
+non-zero address, so the bound moves to 1.0.96. This is the same
+conclusion svesnav reached for the same board on 7.0; see NOTICE.
+
+The version print moves from dev_dbg to dev_info, because the value is
+what decides the branch above and it is otherwise invisible unless
+dynamic debug is set up before the first decode.
+---
+ drivers/media/platform/qcom/venus/hfi_msgs.c | 4 +++-
+ drivers/media/platform/qcom/venus/vdec.c     | 2 +-
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/venus/hfi_msgs.c b/drivers/media/platform/qcom/venus/hfi_msgs.c
+index 47b99d5..4211da5 100644
+--- a/drivers/media/platform/qcom/venus/hfi_msgs.c
++++ b/drivers/media/platform/qcom/venus/hfi_msgs.c
+@@ -325,7 +325,9 @@ sys_get_prop_image_version(struct venus_core *core,
+ 	return;
+ 
+ done:
+-	dev_dbg(dev, VDBGL "F/W version: %s, major %u, minor %u, revision %u\n",
++	/* DBY-W09: 版本决定 vdec.c 的 EOS 空 buffer 地址（0 还是 0xdeadb000），
++	 * 为定位 SMMU iova=0 的 fault，这里用 info 级打印出来，开机就能看到。 */
++	dev_info(dev, VDBGL "F/W version: %s, major %u, minor %u, revision %u\n",
+ 		img_ver, core->venus_ver.major, core->venus_ver.minor, core->venus_ver.rev);
+ 
+ 	smem_tbl_ptr = qcom_smem_get(QCOM_SMEM_HOST_ANY,
+diff --git a/drivers/media/platform/qcom/venus/vdec.c b/drivers/media/platform/qcom/venus/vdec.c
+index 6a43ea1..5220bac 100644
+--- a/drivers/media/platform/qcom/venus/vdec.c
++++ b/drivers/media/platform/qcom/venus/vdec.c
+@@ -574,7 +574,7 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
+ 		 * avoids misapplying this quirk and breaking VP9 decode on SC7280.
+ 		 */
+ 
+-		if (IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 87))
++		if (IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 96))
+ 			fdata.device_addr = 0;
+ 		else
+ 			fdata.device_addr = 0xdeadb000;

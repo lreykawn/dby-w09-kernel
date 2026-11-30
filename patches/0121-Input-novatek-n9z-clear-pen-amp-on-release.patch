@@ -1,0 +1,59 @@
+From 6408c06cc3901d7b0838941545a4bf8822a80102 Mon Sep 17 00:00:00 2001
+From: lreykawn <lreykawn@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 10:20:20 +0800
+Subject: [PATCH 2/2] =?UTF-8?q?Input:=20novatek-n9z=20-=20=E6=8A=AC?=
+ =?UTF-8?q?=E7=AC=94=E6=97=B6=E6=8A=8A=20pen=5Famp0/1=20=E6=B8=85=E9=9B=B6?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+「手触会死，动一下手写笔就活过来」的根因。
+
+pen_amp0/pen_amp1 只由 nvt_process_pen_frame() 写入，抬笔后没有笔帧
+就永远停在最后一帧。而「写完字立刻抬手、面板随即切回手指扫描」这个
+最常见动作，最后一帧还在书写中（实测 amp0 1500+），残值就一直冻在
+高位 —— 谁读它谁被骗：
+
+  · 笔桥在 BLE 压力报文静默 >5 s 时会退回「面板振幅判接触」，读的
+    就是这两个值。amp 恒 >= 800 → amp_contact 恒真 → touch 恒真 →
+    EVIOCGRAB 独占的触摸屏被无限期压制，用户看到的就是手触全死；
+  · 笔一动、蓝牙报文恢复，桥退出振幅兜底、回到压力判定，手触「复活」。
+    这就是那个「玄学」现象的全部成因。
+
+抬笔（nvt_release_pen）时清零，没有笔帧就是 0，任何「amp >= 门限即
+接触」都不可能被残值骗到。
+
+配套的用户态改动在 matepad-pen.py：只用「确实有新笔帧」的幅度当接触
+证据，并且蓝牙报文与面板笔帧两个证据同时失效时一律不压手指。
+---
+ drivers/input/touchscreen/novatek-n9z-afe.c | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/input/touchscreen/novatek-n9z-afe.c b/drivers/input/touchscreen/novatek-n9z-afe.c
+index 038c528..190242f 100644
+--- a/drivers/input/touchscreen/novatek-n9z-afe.c
++++ b/drivers/input/touchscreen/novatek-n9z-afe.c
+@@ -1184,7 +1184,22 @@ bool nvt_process_pen_frame(struct nvt_data *ts, unsigned int len)
+ /* 笔离开后抬起悬浮状态。 */
+ void nvt_release_pen(struct nvt_data *ts)
+ {
+-if (!ts->pen_active || !ts->pen_input)
++	/*
++	 * 幅度必须跟着清掉（2026-11-29）。
++	 *
++	 * pen_amp0/1 只有笔帧（nvt_process_pen_frame）会写，抬笔后没有笔帧就
++	 * 永远停在最后一帧的值上。而「写完字立刻抬手、面板随即切回手指扫描」
++	 * 这种最常见的动作，最后一帧还在书写中（实测 amp0 1500+），于是残值
++	 * 冻结在高位。用户态拿它判「笔尖接触」——尤其蓝牙压力报文一静默
++	 * （笔休眠 >5 s）就会退回振幅判定——就会恒真，触摸屏被无限期压制，
++	 * 体感是「手触全死，动一下笔才活」。
++	 *
++	 * 清零后没有笔帧就是 0，任何「amp >= 门限即接触」都不可能被残值骗到。
++	 */
++	WRITE_ONCE(pen_amp0, 0);
++	WRITE_ONCE(pen_amp1, 0);
++
++	if (!ts->pen_active || !ts->pen_input)
+ 		return;
+ 
+ 	input_report_key(ts->pen_input, BTN_TOOL_PEN, 0);

@@ -1,0 +1,218 @@
+From 941db0487585a4e033ed4a3b29eb3af519d2946b Mon Sep 17 00:00:00 2001
+From: lreykawn <lreykawn@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 08:20:22 +0800
+Subject: [PATCH] Input: novatek-n9z - freeze baseline per node instead of per
+ frame
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+dyn_baseline 的 freeze 原来是全局布尔：只要有一个节点 d >= min(threshold,300)，
+就整帧冻结全部 NVT_FRAME_NODES 个节点的基线跟踪。阵列边缘存在恒定的 AFE 暂态
+点（实测 r=1,c=31，delta 776~803，被 noise_area 当暂态丢掉），它每帧都触发
+freeze —— 基线从预热那 16 帧之后再没更新过一次，温漂无限制累积到 +800，越过
+threshold 之后变成每秒约 40 个假触点。
+
+同一个 .ko、同一块面板，只切 dyn_baseline 的 A/B：
+  dyn=1  rest=-50..803  noise_dropped +124/s  hist_finger +40/s
+  dyn=0  rest=-349..517 noise_dropped +0      hist_finger +0
+修成逐节点之后：
+  修后   rest=-65..+67  noise_dropped +0      hist_finger +0（静置 30 s）
+
+顺带入库 touch_step_max（原始坐标每帧限速 20 px，防单帧跳变越过
+touch_unlock_px 触发假解锁），此前的改动，设备上已验证。
+---
+ drivers/input/touchscreen/novatek-n9z-afe.c | 102 +++++++++++++++-----
+ drivers/input/touchscreen/novatek-n9z.h     |   2 +
+ 2 files changed, 82 insertions(+), 22 deletions(-)
+
+diff --git a/drivers/input/touchscreen/novatek-n9z-afe.c b/drivers/input/touchscreen/novatek-n9z-afe.c
+index 6ec3dc0..7b868c5 100644
+--- a/drivers/input/touchscreen/novatek-n9z-afe.c
++++ b/drivers/input/touchscreen/novatek-n9z-afe.c
+@@ -378,6 +378,25 @@ module_param(touch_unlock_px, uint, 0644);
+ MODULE_PARM_DESC(touch_unlock_px,
+ 		 "离按下点超过这么多 px 就解锁为直通（真滑动不加延迟），0 = 永远平滑");
+ 
++/*
++ * 原始坐标限速（px/帧）。
++ *
++ * 上面那套平滑只压得住「连续小抖动」，压不住「单帧大跳变」：面板逐帧
++ * argmax 会偶尔跳到远处电极上，实测一帧能跳 180~400 px（sysfs motion_max
++ * 长期在 60 单位 ≈ 3.7 节点）。0.25 的 EMA 对这种阶跃照样放大成 45~100 px
++ * 的输出，直接越过 touch_unlock_px 触发**假解锁**，当帧就直通到几百 px
++ * 外 —— 系统看到的就是「按下去然后瞬间滑走」，这次点击作废。反过来说，
++ * 解锁计数里有多少是真的在滑，光看计数分不出来，只能从源头限速。
++ *
++ * 120 Hz 下 20 px/帧 = 2400 px/s，真实手指滑动到不了这个速度，所以
++ * 限速只砍噪声、不砍操作。跳变被限制在 20 px 以内之后，单帧最多让
++ * 输出偏 5 px，永远攒不到 40 px，假解锁就没有了。
++ */
++static unsigned int touch_step_max = 20;
++module_param(touch_step_max, uint, 0644);
++MODULE_PARM_DESC(touch_step_max,
++		 "原始坐标每帧最大变化 px，超出的部分按此限速，防单帧跳变触发假解锁，0 关闭");
++
+ static unsigned int weak_hold_frames = 2;
+ module_param(weak_hold_frames, uint, 0644);
+ MODULE_PARM_DESC(weak_hold_frames,
+@@ -1772,14 +1791,19 @@ static void nvt_report_contacts(struct nvt_data *ts, struct nvt_contact *cur,
+ 	}
+ 
+ 	for (i = 0; i < count; i++) {
++		int raw_x, raw_y;
++
+ 		j = slot_of[i];
+ 		if (j < 0)
+ 			continue;
+ 
++		raw_x = cur[i].x;
++		raw_y = cur[i].y;
++
+ 		/*
+-		 * 位置稳定（见 touch_smooth_div / weak_hold_frames）。只对
+-		 * 「延续的触点」生效：新触点的第一帧必须用真实位置，否则
+-		 * 点击永远落在上一指的位置上。
++		 * 位置稳定（见 touch_smooth_div / touch_step_max /
++		 * weak_hold_frames）。只对「延续的触点」生效：新触点的
++		 * 第一帧必须用真实位置，否则点击永远落在上一指的位置上。
+ 		 */
+ 		if (ts->prev[j].used && ts->prev[j].id == cur[i].id) {
+ 			if (!cur[i].major && weak_hold_frames &&
+@@ -1790,9 +1814,31 @@ static void nvt_report_contacts(struct nvt_data *ts, struct nvt_contact *cur,
+ 				weak_holds++;
+ 			} else {
+ 				struct nvt_contact *pv = &ts->prev[j];
++				int prx = pv->rx ? pv->rx : pv->x;
++				int pry = pv->ry ? pv->ry : pv->y;
+ 
+ 				cur[i].weak = 0;
+ 
++				/*
++				 * 先限速再判解锁：单帧几百 px 的假跳变在
++				 * 这里被压到 touch_step_max 以内，攒不到
++				 * touch_unlock_px，不会再触发假解锁。
++				 * 只在未解锁时限速 —— 真滑动解锁后必须
++				 * 直通，否则快速甩动会被拖慢。
++				 */
++				if (touch_step_max && !pv->unlocked) {
++					int mx = (int)touch_step_max;
++
++					if (cur[i].x - prx > mx)
++						cur[i].x = prx + mx;
++					else if (prx - cur[i].x > mx)
++						cur[i].x = prx - mx;
++					if (cur[i].y - pry > mx)
++						cur[i].y = pry + mx;
++					else if (pry - cur[i].y > mx)
++						cur[i].y = pry - mx;
++				}
++
+ 				if (!pv->unlocked && touch_unlock_px &&
+ 				    (abs(cur[i].x - pv->ax) > (int)touch_unlock_px ||
+ 				     abs(cur[i].y - pv->ay) > (int)touch_unlock_px)) {
+@@ -1813,11 +1859,15 @@ static void nvt_report_contacts(struct nvt_data *ts, struct nvt_contact *cur,
+ 				cur[i].ay = pv->ay;
+ 				cur[i].unlocked = pv->unlocked;
+ 			}
++			cur[i].rx = raw_x;
++			cur[i].ry = raw_y;
+ 		} else {
+ 			/* 新触点：锚点＝原始落点，不进平滑 */
+ 			cur[i].weak = 0;
+ 			cur[i].ax = cur[i].x;
+ 			cur[i].ay = cur[i].y;
++			cur[i].rx = raw_x;
++			cur[i].ry = raw_y;
+ 			cur[i].unlocked = false;
+ 		}
+ 
+@@ -1861,13 +1911,24 @@ void nvt_process_frame(struct nvt_data *ts)
+ 	}
+ 
+ 	if (dyn_baseline) {
+-		bool freeze = false;
+ 		/*
+-		 * 冻结门限跟着触点门限走，但不超过 300：只要有一个节点
+-		 * 达到了「会被当成触点」的电平，就说明有手指压着，这一帧
+-		 * 不能再动基线，否则手指会被一帧一个单位吃进基线、信号
+-		 * 越来越弱。threshold 降到 300 之后冻结也得跟着降，否则
+-		 * 峰值 300~600 的轻触压不住基线。
++		 * 逐节点冻结（2026-11-29 重写，原实现是全局 freeze）。
++		 *
++		 * 原实现：只要有一个节点 d >= freeze_at，就整帧冻结全部
++		 * NVT_FRAME_NODES 个节点的基线跟踪。但阵列边缘存在恒定的
++		 * AFE 暂态点（实测 r=1,c=31 delta 776~803，被 noise_area
++		 * 当暂态丢掉），它每帧都触发 freeze —— 于是基线从预热那
++		 * 16 帧之后再没更新过一次，温漂无限制累积：rest_max 从
++		 * 刚加载时的 ±68 一路涨到 800，越过 threshold 之后变成
++		 * 每秒约 40 个假触点（hist_finger +40/s），同时
++		 * noise_dropped 以满帧率 +124/s 增长。
++		 *
++		 * 这就是「刚 reload 完好用、用一两个小时就不跟手」的根因，
++		 * 也是之前把 threshold 抬到 700 的唯一原因（治标：抬高门限
++		 * 让漂移量还没到就被压住，代价是信噪比和边缘精度）。
++		 *
++		 * 现在每个节点自己判断：本节点信号大就只冻结它自己，
++		 * 别的节点该跟的照跟。一个坏点再也挟持不了整块面板。
+ 		 */
+ 		int freeze_at = min_t(unsigned int, threshold, 300);
+ 
+@@ -1875,24 +1936,20 @@ void nvt_process_frame(struct nvt_data *ts)
+ 			int raw = get_unaligned_le16(p + i * 2);
+ 			int d = raw - (int)ts->base[i];
+ 
+-			if (d >= freeze_at)
+-				freeze = true;
+ 			if (d <= -300) {
++				/*
++				 * 信号远低于基线（手指抬起、面板回稳）：
++				 * 直接重锚，别让负偏置赖着不走。
++				 */
+ 				ts->base[i] = (u16)raw;
+ 				base_resets++;
+ 				ts->base_resets++;
+ 				d = 0;
+-			}
+-			ts->delta[i] = (s16)d;
+-		}
+-		/*
+-		 * 有节点信号 ≥300 说明有手指压着，这时不能动基线，否则
+-		 * 手指会被一帧一个单位慢慢吃进基线、信号越来越弱。
+-		 */
+-		if (!freeze) {
+-			for (i = 0; i < NVT_FRAME_NODES; i++) {
+-				int raw = get_unaligned_le16(p + i * 2);
+-
++			} else if (d < freeze_at) {
++				/*
++				 * 只有「不像触点」的量级才允许慢慢跟，
++				 * 否则手指会被一帧一个单位吃进基线。
++				 */
+ 				if (raw > (int)ts->base[i]) {
+ 					if (ts->base[i] < 0xffff)
+ 						ts->base[i]++;
+@@ -1901,6 +1958,7 @@ void nvt_process_frame(struct nvt_data *ts)
+ 						ts->base[i]--;
+ 				}
+ 			}
++			ts->delta[i] = (s16)d;
+ 		}
+ 	} else {
+ 		for (i = 0; i < NVT_FRAME_NODES; i++)
+diff --git a/drivers/input/touchscreen/novatek-n9z.h b/drivers/input/touchscreen/novatek-n9z.h
+index 5eb5979..f28ac9e 100644
+--- a/drivers/input/touchscreen/novatek-n9z.h
++++ b/drivers/input/touchscreen/novatek-n9z.h
+@@ -203,6 +203,8 @@ struct nvt_contact {
+ 	int weak;	/* 连续弱帧数（位置保持用，见 weak_hold_frames） */
+ 	int ax;		/* 按下点，位置平滑的锁定框中心 */
+ 	int ay;
++	int rx;		/* 上一帧的原始坐标（限速基准，见 touch_step_max） */
++	int ry;
+ 	bool unlocked;	/* 离按下点太远，本触点后续直通不平滑 */
+ 	/*
+ 	 * 连通域形状。面积分不出「指腹」和「被截断的掌侧」——两者都能
+-- 
+2.53.0
+

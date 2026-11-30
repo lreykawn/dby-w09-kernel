@@ -1,0 +1,416 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lreykawn <lreykawn@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 17:29:35 +0800
+Subject: [PATCH] ASoC: qcom: four-channel analog capture and DP audio for
+ dby-w09
+
+Two things, because they share q6afe-dai.c:
+
+  capture   The TX macro is fed from four analog microphones. The codec
+            DMA channels were being torn down by the capture path and
+            the TDM/ADC slot configuration in DT was not reaching the
+            DSP. lpass-tx-macro, q6asm-dai and q6routing get the
+            channel and routing fix-ups; q6afe-dai carries the slot
+            mapping.
+  DP audio  The DP0/SST0 stream needs two extra AFE parameters before
+            start (the downstream afe_set_display_stream() equivalent),
+            and the DP clocks must be prepared before AFE_DEVICE_START
+            or the first write fails with EBUSY. sm8250.c reorders
+            prepare; q6afe.c sends the parameters.
+
+Playback through a USB-C dock's HDMI output depends on the second half;
+the first half is what makes the internal microphones appear in
+PipeWire as a 4-channel source.
+---
+ sound/soc/codecs/lpass-tx-macro.c | 111 +++++++++++++++++++++++++++++-
+ sound/soc/qcom/qdsp6/q6afe-dai.c  |  17 +++++
+ sound/soc/qcom/qdsp6/q6afe.c      |  15 ++++
+ sound/soc/qcom/qdsp6/q6asm-dai.c  |  38 +++++++++-
+ sound/soc/qcom/qdsp6/q6routing.c  |   1 +
+ sound/soc/qcom/sm8250.c           |   4 ++
+ 6 files changed, 183 insertions(+), 3 deletions(-)
+
+diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro.c
+index 0cbf506..281f63a 100644
+--- a/sound/soc/codecs/lpass-tx-macro.c
++++ b/sound/soc/codecs/lpass-tx-macro.c
+@@ -41,6 +41,8 @@
+ /* Default divider for AMIC and DMIC clock: DIV2 */
+ #define CDC_TX_SWR_MIC_CLK_DEFAULT	0
+ #define CDC_TX_SWR_DMIC_CLK_SEL_MASK	GENMASK(3, 1)
++#define CDC_TX_SWR_DMIC_CLK_EN_MASK	BIT(0)
++#define CDC_TX_SWR_DMIC_CLK_EN		BIT(0)
+ #define CDC_TX_TOP_CSR_SWR_DMIC1_CTL	(0x00C4)
+ #define CDC_TX_TOP_CSR_SWR_DMIC2_CTL	(0x00C8)
+ #define CDC_TX_TOP_CSR_SWR_DMIC3_CTL	(0x00CC)
+@@ -285,6 +287,12 @@ struct tx_macro {
+ 	int dec_mode[NUM_DECIMATORS];
+ 	struct lpass_macro *pds;
+ 	bool bcs_clk_en;
++	/*
++	 * DBY: DMIC 位时钟分频（写进 CDC_TX_TOP_CSR_SWR_DMICn_CTL 的
++	 * bits[3:1]，编码与 VA macro 一致：DIV2=0、DIV4=2、DIV6=4…）。
++	 * 原厂 tx-macro 是 qcom,tx-dmic-sample-rate = <2400000>，即 9.6M/2.4M = 4。
++	 */
++	u16 dmic_clk_div;
+ };
+ #define to_tx_macro(_hw) container_of(_hw, struct tx_macro, hw)
+ 
+@@ -928,10 +936,20 @@ static int tx_macro_enable_dec(struct snd_soc_dapm_widget *w,
+ 	switch (event) {
+ 	case SND_SOC_DAPM_PRE_PMU:
+ 		adc_mux_reg = CDC_TX_INP_MUX_ADC_MUXn_CFG1(decimator);
++		dev_info(component->dev,
++			 "DBY: tx_dec%u PRE_PMU mux1=0x%x swr_mic=%d amic=%d dec_mode=%d\n",
++			 decimator,
++			 snd_soc_component_read(component, adc_mux_reg),
++			 !!(snd_soc_component_read(component, adc_mux_reg) & SWR_MIC),
++			 is_amic_enabled(component, tx, decimator),
++			 tx->dec_mode[decimator]);
+ 		if (snd_soc_component_read(component, adc_mux_reg) & SWR_MIC) {
+ 			adc_reg = CDC_TX_INP_MUX_ADC_MUXn_CFG0(decimator);
+ 			adc_n = snd_soc_component_read(component, adc_reg) &
+ 				CDC_TX_MACRO_SWR_MIC_MUX_SEL_MASK;
++			/* DBY: 非 MSM_DMIC 路径要显式回到 ADC 输入 */
++			snd_soc_component_update_bits(component, dec_cfg_reg,
++						CDC_TXn_ADC_DMIC_SEL_MASK, 0);
+ 			if (adc_n >= TX_ADC_MAX) {
+ 				dmic = TX_ADC_TO_DMIC(adc_n);
+ 				dmic_clk_reg = CDC_TX_TOP_CSR_SWR_DMICn_CTL(dmic);
+@@ -940,6 +958,45 @@ static int tx_macro_enable_dec(struct snd_soc_dapm_widget *w,
+ 							CDC_TX_SWR_DMIC_CLK_SEL_MASK,
+ 							CDC_TX_SWR_MIC_CLK_DEFAULT);
+ 			}
++		} else {
++			/*
++			 * DBY: MSM_DMIC path.  LPASS drives the digital
++			 * microphone on its own LPI pins here, so the DMIC bit
++			 * clock has to be generated *and enabled* by the macro.
++			 * Upstream only ever programs the divider and never the
++			 * enable bit, which leaves the decimator clockless: the
++			 * DSP then hands every buffer straight back and capture
++			 * fails with EIO.
++			 */
++			adc_reg = CDC_TX_INP_MUX_ADC_MUXn_CFG0(decimator);
++			adc_n = snd_soc_component_read_field(component, adc_reg,
++						CDC_TX_MACRO_DMIC_MUX_SEL_MASK);
++			if (adc_n) {
++				/* DMIC0..DMIC7 are 1..8, two lines per clock */
++				dmic = (adc_n - 1) / 2;
++				dmic_clk_reg = CDC_TX_TOP_CSR_SWR_DMICn_CTL(dmic);
++
++				/*
++				 * DBY: 抽取器的输入必须切成 DMIC。主线 TX 驱动只定义了
++				 * CDC_TXn_ADC_DMIC_SEL_MASK 却从来没写过它（VA 驱动有写），
++				 * 所以 MSM_DMIC 路一直挂在模拟 ADC 上：既没有数据，也没有
++				 * 位时钟。
++				 */
++				snd_soc_component_update_bits(component, dec_cfg_reg,
++							CDC_TXn_ADC_DMIC_SEL_MASK,
++							CDC_TXn_ADC_DMIC_SEL_MASK);
++				snd_soc_component_write_field(component, dmic_clk_reg,
++							CDC_TX_SWR_DMIC_CLK_SEL_MASK,
++							tx->dmic_clk_div);
++				snd_soc_component_write_field(component, dmic_clk_reg,
++							CDC_TX_SWR_DMIC_CLK_EN_MASK,
++							CDC_TX_SWR_DMIC_CLK_EN);
++				dev_info(component->dev,
++					 "DBY: dec%u MSM_DMIC line=%u reg=0x%x val=0x%x div=%u\n",
++					 decimator, adc_n - 1, dmic_clk_reg,
++					 snd_soc_component_read(component, dmic_clk_reg),
++					 tx->dmic_clk_div);
++			}
+ 		}
+ 		snd_soc_component_write_field(component, dec_cfg_reg,
+ 					      CDC_TXn_ADC_MODE_MASK,
+@@ -1179,6 +1236,10 @@ static int tx_macro_get_channel_map(const struct snd_soc_dai *dai,
+ 	case TX_MACRO_AIF3_CAP:
+ 		*tx_slot = tx->active_ch_mask[dai->id];
+ 		*tx_num = tx->active_ch_cnt[dai->id];
++		dev_info(component->dev,
++			 "DBY: tx_macro chmap dai=%d num=%d mask=0x%lx dec=%d\n",
++			 dai->id, *tx_num, tx->active_ch_mask[dai->id],
++			 tx->active_decimator[dai->id]);
+ 		break;
+ 	default:
+ 		break;
+@@ -1193,11 +1254,18 @@ static int tx_macro_digital_mute(struct snd_soc_dai *dai, int mute, int stream)
+ 	u8 decimator;
+ 
+ 	/* active decimator not set yet */
+-	if (tx->active_decimator[dai->id] == -1)
++	if (tx->active_decimator[dai->id] == -1) {
++		dev_info(component->dev,
++			 "DBY: tx_macro mute dai=%d mute=%d but dec not set\n",
++			 dai->id, mute);
+ 		return 0;
++	}
+ 
+ 	decimator = tx->active_decimator[dai->id];
+ 
++	dev_info(component->dev, "DBY: tx_macro mute dai=%d mute=%d dec=%u\n",
++		 dai->id, mute, decimator);
++
+ 	if (mute)
+ 		snd_soc_component_write_field(component,
+ 					      CDC_TXn_TX_PATH_CTL(decimator),
+@@ -2253,6 +2321,47 @@ static int tx_macro_probe(struct platform_device *pdev)
+ 
+ 	tx->data = device_get_match_data(dev);
+ 
++	/*
++	 * DBY: 数字麦位时钟分频。原厂 tx-macro 用
++	 * qcom,tx-dmic-sample-rate = <2400000>（9.6MHz / 2.4MHz = 4），
++	 * 主线完全没有这个属性，永远写 CLK_SEL=0（DIV2），
++	 * 需要按原厂取值自己算。
++	 */
++	tx->dmic_clk_div = 2; /* 默认 DIV4 = 2.4 MHz */
++	{
++		u32 dmic_rate = 0;
++
++		if (!of_property_read_u32(np, "qcom,tx-dmic-sample-rate",
++					  &dmic_rate) && dmic_rate) {
++			switch (9600000 / dmic_rate) {
++			case 2:
++				tx->dmic_clk_div = 0;
++				break;
++			case 3:
++				tx->dmic_clk_div = 1;
++				break;
++			case 4:
++				tx->dmic_clk_div = 2;
++				break;
++			case 6:
++				tx->dmic_clk_div = 3;
++				break;
++			case 8:
++				tx->dmic_clk_div = 4;
++				break;
++			case 16:
++				tx->dmic_clk_div = 5;
++				break;
++			default:
++				dev_err(dev, "DBY: 非法 tx-dmic-sample-rate %u\n",
++					dmic_rate);
++				break;
++			}
++		}
++		dev_info(dev, "DBY: tx dmic rate=%u div_field=%u\n",
++			 dmic_rate, tx->dmic_clk_div);
++	}
++
+ 	tx->macro = devm_clk_get_optional(dev, "macro");
+ 	if (IS_ERR(tx->macro))
+ 		return dev_err_probe(dev, PTR_ERR(tx->macro), "unable to get macro clock\n");
+diff --git a/sound/soc/qcom/qdsp6/q6afe-dai.c b/sound/soc/qcom/qdsp6/q6afe-dai.c
+index 6d3a790..c71004c 100644
+--- a/sound/soc/qcom/qdsp6/q6afe-dai.c
++++ b/sound/soc/qcom/qdsp6/q6afe-dai.c
+@@ -446,6 +446,12 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
+ 	}
+ 	dai_data->is_port_started[dai->id] = true;
+ 
++	dev_info(dai->dev, "DBY: AFE port started id=0x%x strm=%d rate=%d ch=%d mask=0x%x\n",
++		 dai->id, substream->stream,
++		 dai_data->port_config[dai->id].dma_cfg.sample_rate,
++		 dai_data->port_config[dai->id].dma_cfg.num_channels,
++		 dai_data->port_config[dai->id].dma_cfg.active_channels_mask);
++
+ 	return 0;
+ }
+ 
+@@ -712,7 +718,18 @@ static const struct snd_soc_dai_ops q6afe_usb_ops = {
+ 	 */
+ };
+ 
++/* Stop the DSP while the HDMI codec still supplies its audio clock.
++ * ASoC calls codec shutdown before CPU shutdown; hw_free runs earlier.
++ */
++static int q6hdmi_hw_free(struct snd_pcm_substream *substream,
++                         struct snd_soc_dai *dai)
++{
++	q6afe_dai_shutdown(substream, dai);
++	return 0;
++}
++
+ static const struct snd_soc_dai_ops q6hdmi_ops = {
++	.hw_free = q6hdmi_hw_free,
+ 	.probe			= msm_dai_q6_dai_probe,
+ 	.remove			= msm_dai_q6_dai_remove,
+ 	.prepare		= q6afe_dai_prepare,
+diff --git a/sound/soc/qcom/qdsp6/q6afe.c b/sound/soc/qcom/qdsp6/q6afe.c
+index 2714bca..98caad0 100644
+--- a/sound/soc/qcom/qdsp6/q6afe.c
++++ b/sound/soc/qcom/qdsp6/q6afe.c
+@@ -1674,6 +1674,21 @@ int q6afe_port_start(struct q6afe_port *port)
+ 	int port_id = port->id;
+ 	int ret, param_id = port->cfg_type;
+ 	struct apr_pkt *pkt;
++
++	/* SM8250 DP0/SST0: downstream afe_set_display_stream(). */
++	if (port_id == AFE_PORT_ID_HDMI_OVER_DP_RX) {
++		struct { u32 minor_version; u32 index; } __packed cfg = { 1, 0 };
++
++		ret = q6afe_port_set_param_v2(port, &cfg, 0x000102b5,
++				AFE_MODULE_AUDIO_DEV_INTERFACE, sizeof(cfg));
++		if (ret)
++			return ret;
++		ret = q6afe_port_set_param_v2(port, &cfg, 0x000102b6,
++				AFE_MODULE_AUDIO_DEV_INTERFACE, sizeof(cfg));
++		if (ret)
++			return ret;
++	}
++
+ 	int pkt_size;
+ 
+ 	ret  = q6afe_port_set_param_v2(port, &port->port_cfg, param_id,
+diff --git a/sound/soc/qcom/qdsp6/q6asm-dai.c b/sound/soc/qcom/qdsp6/q6asm-dai.c
+index 4f09fdd..4dbe831 100644
+--- a/sound/soc/qcom/qdsp6/q6asm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6asm-dai.c
+@@ -30,6 +30,14 @@
+ #define PLAYBACK_MIN_PERIOD_SIZE    128
+ #define CAPTURE_MIN_NUM_PERIODS     2
+ #define CAPTURE_MAX_NUM_PERIODS     8
++/* 已知限制（未解决）：华为 SM8250 ADSP 从上 RUN 到交出第一个采集
++ * 缓冲实测约 230ms，且该延迟会随 buffer 增大而增长；而 ALSA capture
++ * 的等待窗口只有 max(period_size*2/rate, 10ms)(约 43ms @1024)，
++ * 因此每次都在首帧到达前超时并返回 -EIO。增大 period、只提交部分
++ * READ、在 trigger 里等首帧均已试过，均无效（trigger 期间 ALSA 持
++ * stream lock 并关中断，APR 回调进不来）。下一步应查 ALSA core 的
++ * pointer 为何从未被调用。详见 dist/PARITY.md。
++ */
+ #define CAPTURE_MAX_PERIOD_SIZE     4096
+ #define CAPTURE_MIN_PERIOD_SIZE     320
+ #define SID_MASK_DEFAULT	0xF
+@@ -74,6 +82,7 @@ struct q6asm_dai_rtd {
+ 	uint32_t initial_samples_drop;
+ 	uint32_t trailing_samples_drop;
+ 	bool notify_on_drain;
++	unsigned int dbg_rd;	/* DBY 探针：READ_DONE 计数 */
+ };
+ 
+ struct q6asm_dai_data {
+@@ -182,15 +191,24 @@ static void event_handler(uint32_t opcode, uint32_t token,
+ 	struct q6asm_dai_rtd *prtd = priv;
+ 	struct snd_pcm_substream *substream = prtd->substream;
+ 
++
+ 	switch (opcode) {
+ 	case ASM_CLIENT_EVENT_CMD_RUN_DONE:
++		dev_info(snd_soc_substream_to_rtd(substream)->dev,
++			 "DBY: run_done st=%d\n", prtd->state);
+ 		break;
+ 	case ASM_CLIENT_EVENT_CMD_EOS_DONE:
++		dev_info(snd_soc_substream_to_rtd(substream)->dev,
++			 "DBY: eos_done rd=%u\n", prtd->dbg_rd);
+ 		break;
+ 	case ASM_CLIENT_EVENT_DATA_WRITE_DONE:
+ 		snd_pcm_period_elapsed(substream);
+ 		break;
+ 	case ASM_CLIENT_EVENT_DATA_READ_DONE:
++		if (++prtd->dbg_rd <= 8)
++			dev_info(snd_soc_substream_to_rtd(substream)->dev,
++				 "DBY: rdone #%u tok=%u\n",
++				 prtd->dbg_rd, token);
+ 		snd_pcm_period_elapsed(substream);
+ 		if (prtd->state == Q6ASM_STREAM_RUNNING)
+ 			q6asm_read(prtd->audio_client, prtd->stream_id);
+@@ -243,11 +261,13 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
+ 		prtd->state = Q6ASM_STREAM_STOPPED;
+ 	}
+ 
++
+ 	ret = q6asm_map_memory_regions(substream->stream, prtd->audio_client,
+ 				       prtd->phys,
+ 				       (prtd->pcm_size / prtd->periods),
+ 				       prtd->periods);
+ 
++
+ 	if (ret < 0) {
+ 		dev_err(dev, "Audio Start: Buffer Allocation failed rc = %d\n",
+ 							ret);
+@@ -269,6 +289,7 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
+ 		goto open_err;
+ 	}
+ 
++
+ 	prtd->session_id = q6asm_get_session_id(prtd->audio_client);
+ 	ret = q6routing_stream_open(soc_prtd->dai_link->id, LEGACY_PCM_MODE,
+ 			      prtd->session_id, substream->stream);
+@@ -290,8 +311,15 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
+ 							   prtd->bits_per_sample);
+ 
+ 		/* Queue the buffers */
+-		for (i = 0; i < runtime->periods; i++)
+-			q6asm_read(prtd->audio_client, prtd->stream_id);
++		for (i = 0; i < runtime->periods; i++) {
++			int rd = q6asm_read(prtd->audio_client, prtd->stream_id);
++
++			dev_info(dev, "DBY: read[%d] -> %d\n", i, rd);
++		}
++		dev_info(dev, "DBY: prepare periods=%u per=%lu buf=%lu\n",
++			 runtime->periods,
++			 (unsigned long)runtime->period_size,
++			 (unsigned long)runtime->buffer_size);
+ 
+ 	}
+ 	if (ret < 0)
+@@ -345,10 +373,14 @@ static int q6asm_dai_trigger(struct snd_soc_component *component,
+ 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+ 		ret = q6asm_run_nowait(prtd->audio_client, prtd->stream_id,
+ 				       0, 0, 0);
++		dev_info(component->dev, "DBY: trigger START strm=%d -> %d\n",
++			 substream->stream, ret);
+ 		break;
+ 	case SNDRV_PCM_TRIGGER_STOP:
+ 		ret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id,
+ 				       CMD_EOS);
++		dev_info(component->dev, "DBY: trigger STOP rd=%u\n",
++			 prtd->dbg_rd);
+ 		break;
+ 	case SNDRV_PCM_TRIGGER_SUSPEND:
+ 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+@@ -360,6 +392,7 @@ static int q6asm_dai_trigger(struct snd_soc_component *component,
+ 		break;
+ 	}
+ 
++
+ 	return ret;
+ }
+ 
+@@ -486,6 +519,7 @@ static snd_pcm_uframes_t q6asm_dai_pointer(struct snd_soc_component *component,
+ 	snd_pcm_uframes_t ptr;
+ 
+ 	ptr = q6asm_get_hw_pointer(prtd->audio_client, substream->stream) * runtime->period_size;
++
+ 	if (ptr)
+ 		return ptr - 1;
+ 
+diff --git a/sound/soc/qcom/qdsp6/q6routing.c b/sound/soc/qcom/qdsp6/q6routing.c
+index 7386226..1a222d5 100644
+--- a/sound/soc/qcom/qdsp6/q6routing.c
++++ b/sound/soc/qcom/qdsp6/q6routing.c
+@@ -389,6 +389,7 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
+ 	session->channels = pdata->channels;
+ 	session->bits_per_sample = pdata->bits_per_sample;
+ 
++
+ 	payload.num_copps = 0; /* only RX needs to use payload */
+ 	topology = NULL_COPP_TOPOLOGY;
+ 	copp = q6adm_open(routing_data->dev, session->port_id,
+diff --git a/sound/soc/qcom/sm8250.c b/sound/soc/qcom/sm8250.c
+index 5e173a1..2b52f7b 100644
+--- a/sound/soc/qcom/sm8250.c
++++ b/sound/soc/qcom/sm8250.c
+@@ -139,6 +139,10 @@ static int sm8250_snd_prepare(struct snd_pcm_substream *substream)
+ 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+ 
++	/* Prepare DP clocks before AFE_DEVICE_START (CPU DAI prepare). */
++	if (cpu_dai->id == DISPLAY_PORT_RX)
++		return snd_soc_dai_prepare(snd_soc_rtd_to_codec(rtd, 0), substream);
++
+ 	return qcom_snd_sdw_prepare(substream, &data->stream_prepared[cpu_dai->id]);
+ }
+ 

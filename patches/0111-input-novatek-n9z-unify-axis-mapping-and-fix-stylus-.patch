@@ -1,0 +1,281 @@
+From fa467fd7b5e73fd9059fc42f0dc5272530ebd3d1 Mon Sep 17 00:00:00 2001
+From: lreykawn <lreykawn@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 21:16:44 +0800
+Subject: [PATCH] input: novatek-n9z: unify axis mapping and fix the stylus tip
+ test
+
+The coordinate path and the stylus path each had their own arithmetic and
+each was wrong in a different way, so the same physical point came out at
+two different pixels.
+
+Coordinates: both paths now go through one helper, nvt_axis_px(), which is
+the HarmonyOS formula read out of libtsa (px = (node + 0.5) * res / nodes).
+The old finger path divided by (N - 1), which puts electrode 0 on the panel
+edge; the electrode centre is half a pitch inside, so both ends were ~25 px
+off. ABS_X is 0..1599 over 32 electrodes (short edge), ABS_Y is 0..2559 over
+50 electrodes, confirmed by EVIOCGABS rather than inferred from Dim1Res.
+
+Stylus: the panel frame has 32 X lines (short edge) and two 50-line Y slots
+(long edge); the old code fed col (1/16 node units) into a 50-node formula.
+The tip test used min(amp0, amp1) < 400, but amp1 drops to 466 while merely
+hovering, so the pen was declared gone mid-stroke. Use amp0 only, threshold
+260, and require three weak frames before releasing.
+
+Palm: palm_area 10 -> 16.
+
+Calibration: the DT table was measured against the old mapping, so it is now
+behind use_calib=0 until a new one is taken.
+---
+ drivers/input/touchscreen/novatek-n9z-afe.c | 141 +++++++++++++++-----
+ drivers/input/touchscreen/novatek-n9z.h     |  12 ++
+ 2 files changed, 120 insertions(+), 33 deletions(-)
+
+diff --git a/drivers/input/touchscreen/novatek-n9z-afe.c b/drivers/input/touchscreen/novatek-n9z-afe.c
+index d03bc8e..fdf2902 100644
+--- a/drivers/input/touchscreen/novatek-n9z-afe.c
++++ b/drivers/input/touchscreen/novatek-n9z-afe.c
+@@ -81,13 +81,26 @@ MODULE_PARM_DESC(pen_diag, "笔帧振幅诊断，1 开启");
+  *
+  * 取 min 而不是 max，是因为噪声帧常常只有一个相位偶然取到大值。
+  */
+-static unsigned int pen_amp_min = 400;
++static unsigned int pen_amp_min = 260;
+ module_param(pen_amp_min, uint, 0644);
+-MODULE_PARM_DESC(pen_amp_min, "笔在场的最小振幅门限，低于此值视为无笔");
++MODULE_PARM_DESC(pen_amp_min,
++		 "笔在场的最小振幅门限(amp0)，低于此值视为无笔。"
++		 "实测噪声 72~127、悬停 260~641、接触 1513~2886");
+ 
+ /* 弱帧诊断的抽帧计数 */
+ static unsigned int pen_weak_dbg;
+ 
++/*
++ * 是否启用设备树里的分段校准表。默认关：那张表是按修正前的错误
++ * 轴序（col 当 X、row 当 Y）实测的像素对应关系，坐标映射改对之后
++ * 它的 raw 一列已经对不上，硬套会再引入一层偏差。方向确认无误后
++ * 重新标定，再置 1 打开。
++ */
++static unsigned int use_calib;
++module_param(use_calib, uint, 0644);
++MODULE_PARM_DESC(use_calib,
++		 "启用 DT 分段校准表(0=关,1=开)。默认关，因为旧表基于修正前的轴序");
++
+ /*
+  * 最近一帧的振幅，供用户态轮询标定「悬停 vs 笔尖接触」。
+  * 打印到 dmesg 会被 ratelimit 掐掉中间过程，轮询这两个只读参数
+@@ -119,9 +132,12 @@ MODULE_PARM_DESC(pen_y_off, "笔 Y 轴像素偏移，正值下移，负值上移
+  * 手掌与握持抑制。整掌按在面板上时固件会把它拆成多个小区域，
+  * 单个面积与手指接近，因此用“同时触点数量”作为主要判据。
+  */
+-static unsigned int palm_area = 10;
++static unsigned int palm_area = 16;
+ module_param(palm_area, uint, 0644);
+-MODULE_PARM_DESC(palm_area, "单个区域达到该节点数即判为手掌，0 关闭");
++MODULE_PARM_DESC(palm_area,
++		 "单个区域达到该节点数即判为手掌，0 关闭。"
++		 "实测正常指尖按实 7~9 节点，原默认 10 只差一个节点就会被"
++		 "整块丢弃并锁屏 300 ms");
+ 
+ static unsigned int palm_edge_area = 20;
+ module_param(palm_edge_area, uint, 0644);
+@@ -286,25 +302,39 @@ static bool nvt_pen_y_track(const u8 *buf, unsigned int base,
+ }
+ 
+ /*
+- * 由 q16 换算面板像素。系数来自 HarmonyOS 侧 1599 帧真值拟合：
+- * X raw = 0.390453·q + 1205.46，Y raw = 0.408203·q − 297.45，
+- * 面板像素为 raw / 8。常量整体放大 128000000 倍做整数除法。
++ * 节点定点坐标换算面板像素。
++ *
++ * 公式直接取自 HarmonyOS libtsa_v1.so + libtsaprmt_v1.so 的实测参数，
++ * 不是拟合出来的：
++ *
++ *   参数块（4 个项目 × 4840 字节）里 @+23/@+24 是 DIM1/DIM2 电极间距
++ *   = 73/75（单位 1/16 mm，即 4.5625 / 4.6875 mm），@+25/@+26 是
++ *   节点数 = 32 × 50，@+138/@+140 是分辨率 = 1600 / 2560。
++ *   32 × 4.5625 = 146.0 mm，50 × 4.6875 = 234.4 mm，对角线 276.2 mm
++ *   = 10.87 英寸，与 MatePad 11 的屏完全吻合，参数可判定为真。
++ *
++ * 由此确定面板的物理布局，这是此前一直搞反的地方：
++ *
++ *   长边 50 个电极 ←→ X 轴 2560 px   （NVT_ROWS）
++ *   短边 32 个电极 ←→ Y 轴 1600 px   （NVT_COLS）
++ *
++ * libtsa 的坐标换算是纯线性的 px = (node + 0.5) × Res ÷ N，电极中心
++ * 落在半个节距处。q16 是 Q14 定点（16384 = 1 个节点），所以：
+  *
+- * X 窗口起点比厂商标定脚本早 3 个节点，同一个物理线号的 q 大 3072，
+- * 截距相应减去 0.390453 × 3072，得到 5.96。
++ *   px = q16 × Res ÷ (N × 16384)
++ *
++ * 笔和手指必须共用这一个式子，否则两者必然系统性错位——这正是
++ * 之前笔点与手触点对不上的原因（笔走拟合仿射，手走 N-1 等分）。
+  */
+-static int nvt_pen_x_px(s64 q16, u32 max)
++static int nvt_axis_px(s64 q16, u32 max, unsigned int nodes)
+ {
+-	s64 px = (390453LL * q16 + 95814144LL) / 128000000LL;
+-
+-	return clamp_val(px, 0, max - 1);
+-}
++	s64 px;
+ 
+-static int nvt_pen_y_px(s64 q16, u32 max)
+-{
+-	s64 px = (408203LL * q16 - 4759200000LL) / 128000000LL;
++	if (q16 < 0)
++		q16 = 0;
++	px = div_s64(q16 * (s64)max, (s64)nodes * 16384);
+ 
+-	return clamp_val(px, 0, max - 1);
++	return clamp_val(px, 0, (int)max - 1);
+ }
+ 
+ /*
+@@ -336,11 +366,26 @@ bool nvt_process_pen_frame(struct nvt_data *ts, unsigned int len)
+ 	else
+ 		yq = yq0;
+ 
+-	x = clamp_val(nvt_pen_x_px(xq, ts->x_max) + pen_x_off,
++	/*
++	 * 轴序（实测 input 量程确认，不要再动）：
++	 *   ABS_X = 0..1599 = 短边 = 32 个电极 = NVT_COLS  ← col
++	 *   ABS_Y = 0..2559 = 长边 = 50 个电极 = NVT_ROWS  ← row
++	 * 笔帧的 NVT_PEN_X_LINES 也正好是 32，xq 天然属于 X 轴。
++	 */
++	x = clamp_val(nvt_axis_px(xq, ts->x_max, NVT_COLS) + pen_x_off,
+ 		      0, (int)ts->x_max - 1);
+-	y = clamp_val(nvt_pen_y_px(yq, ts->y_max) + pen_y_off,
++	y = clamp_val(nvt_axis_px(yq, ts->y_max, NVT_ROWS) + pen_y_off,
+ 		      0, (int)ts->y_max - 1);
+ 
++	/*
++	 * 手指在 nvt_map_coords 里会走 invert，笔这条路径原来漏了，
++	 * 两边翻转不一致时笔会报在对面。保持同一套开关。
++	 */
++	if (invert_x)
++		x = ts->x_max - 1 - x;
++	if (invert_y)
++		y = ts->y_max - 1 - y;
++
+ 	if (pen_diag)
+ 		dev_info_ratelimited(&ts->spi->dev,
+ 				     "pen amp=%u,%u q=%lld,%lld x=%d y=%d\n",
+@@ -353,10 +398,21 @@ bool nvt_process_pen_frame(struct nvt_data *ts, unsigned int len)
+ 	 * 笔抬起后 AFE 仍在输出帧，只是幅度掉到噪声水平，解算出来的
+ 	 * 坐标会在整屏乱跳（实测抬笔后连续几帧 X 从 439 跳到 1225、
+ 	 * Y 在 47 与 2313 之间反复）。坐标跳变门限挡不住这种连续噪声，
+-	 * 只能用幅度判据：真实笔尖 min(amp0, amp1) 在 670 以上，噪声帧
+-	 * 远低于此。弱帧直接收尾悬停，比等 100 ms 超时更跟手。
++	 * 只能用幅度判据。2026-11-23 实测三种状态的 amp0 分布：
++	 *
++	 *   笔远离/无笔噪声   72 .. 127
++	 *   悬停近场         260 .. 641
++	 *   真实接触对       1513 .. 2886
++	 *
++	 * 只看 amp0：它是 X 窗口的峰值，与笔尖的耦合最直接，三类状态
++	 * 之间有 2 倍以上间隔。原先用 min(amp0, amp1) 是错的——amp1 是
++	 * Y 窗口峰值，接触帧最低只有 466，悬停时低到 380，跨在旧门限
++	 * 400 上反复穿越，于是书写中途被判「无笔」、悬停期间反复抖动。
++	 *
++	 * 弱帧不能立刻收尾：抬笔瞬间幅度在门限上下抖，必须连续
++	 * NVT_PEN_WEAK_FRAMES 帧都弱才认定离开。
+ 	 */
+-	if (min(amp0, amp1) < pen_amp_min) {
++	if (amp0 < pen_amp_min) {
+ 		/*
+ 		 * 抽帧打印弱帧幅度，用来校准 pen_amp_min。不能用
+ 		 * dev_info_ratelimited：噪声帧每秒上百个，限速只会漏掉
+@@ -366,9 +422,11 @@ bool nvt_process_pen_frame(struct nvt_data *ts, unsigned int len)
+ 			dev_info(&ts->spi->dev,
+ 				 "pen weak amp=%u,%u x=%d y=%d\n",
+ 				 amp0, amp1, x, y);
+-		nvt_release_pen(ts);
++		if (++ts->pen_weak >= NVT_PEN_WEAK_FRAMES)
++			nvt_release_pen(ts);
+ 		return true;
+ 	}
++	ts->pen_weak = 0;
+ 
+ 	/*
+ 	 * 笔离开后再回来，属于新的一次悬停：先把上一段悬停收尾，
+@@ -434,6 +492,7 @@ void nvt_release_pen(struct nvt_data *ts)
+ 	input_sync(ts->pen_input);
+ 	ts->pen_active = false;
+ 	ts->pen_jumps = 0;
++	ts->pen_weak = 0;
+ }
+ 
+ /*
+@@ -673,16 +732,32 @@ static void nvt_map_coords(struct nvt_data *ts, struct nvt_contact *c)
+ 	u32 x, y;
+ 
+ 	if (!swap_xy) {
+-		x = div64_u64(col * ts->x_max, 16ULL * (NVT_COLS - 1));
+-		y = div64_u64(row * ts->y_max, 16ULL * (NVT_ROWS - 1));
+-		x = nvt_calibrate(x, ts->cal_x_raw, ts->cal_x_map,
+-				  ts->ncal_x, ts->x_max - 1);
+-		y = nvt_calibrate(y, ts->cal_y_raw, ts->cal_y_map,
+-				  ts->ncal_y, ts->y_max - 1);
++		/*
++		 * 轴序由 input 量程实测确定，不能靠电极数推断：
++		 *   ABS_X = 0..1599（短边，32 电极）← col
++		 *   ABS_Y = 0..2559（长边，50 电极）← row
++		 * 两者 px/节点 都是 50 左右，互相印证。
++		 *
++		 * col/row 是 1/16 节点的定点值，×1024 得 Q14，
++		 * +8192 补半个节距（电极中心在半个节距处）。
++		 */
++		x = nvt_axis_px((s64)col * 1024 + 8192, ts->x_max, NVT_COLS);
++		y = nvt_axis_px((s64)row * 1024 + 8192, ts->y_max, NVT_ROWS);
++
++		/*
++		 * 设备树里的分段校准表是按旧的（错的）轴序实测出来的像素
++		 * 对应关系，raw 一栏在新映射下已经失去意义，默认不启用。
++		 * 等方向确认无误后重新标定一套，再用 use_calib=1 打开。
++		 */
++		if (use_calib) {
++			x = nvt_calibrate(x, ts->cal_x_raw, ts->cal_x_map,
++					  ts->ncal_x, ts->x_max - 1);
++			y = nvt_calibrate(y, ts->cal_y_raw, ts->cal_y_map,
++					  ts->ncal_y, ts->y_max - 1);
++		}
+ 	} else {
+-		/* 校准节点按默认轴序给出，swap_xy 时不应用 */
+-		x = div64_u64(row * ts->x_max, 16ULL * (NVT_ROWS - 1));
+-		y = div64_u64(col * ts->y_max, 16ULL * (NVT_COLS - 1));
++		x = nvt_axis_px((s64)row * 1024 + 8192, ts->x_max, NVT_ROWS);
++		y = nvt_axis_px((s64)col * 1024 + 8192, ts->y_max, NVT_COLS);
+ 	}
+ 
+ 	/* swap_xy 分支不经过校准，先把边界收紧到 input 允许的范围 */
+diff --git a/drivers/input/touchscreen/novatek-n9z.h b/drivers/input/touchscreen/novatek-n9z.h
+index fb8decd..06d5556 100644
+--- a/drivers/input/touchscreen/novatek-n9z.h
++++ b/drivers/input/touchscreen/novatek-n9z.h
+@@ -90,6 +90,16 @@ struct device;
+ /* 笔离开后保持悬浮坐标的时间，超过后上报 BTN_TOOL_PEN=0 */
+ #define NVT_PEN_RELEASE_MS	100
+ 
++/*
++ * 连续多少帧幅度低于 pen_amp_min 才判定笔已离开。
++ *
++ * 抬笔瞬间上行信号衰减，幅度会在门限上下反复穿越：实测一次抬笔后
++ * 78 ms 内 BTN_TOOL_PEN 翻转了 9 次（每次翻转都伴随一轮 enter/leave），
++ * 落笔时如果夹着这种翻转，合成层会把这次点击当成「工具已离开」丢掉。
++ * 300 Hz 下 3 帧只有 10 ms，不影响跟手。
++ */
++#define NVT_PEN_WEAK_FRAMES	3
++
+ /* 单帧坐标跳变门限，超过视为信号衰减时的噪声峰值 */
+ #define NVT_PEN_JUMP_LIMIT	300
+ 
+@@ -222,6 +232,8 @@ struct nvt_data {
+ 	int pen_y;
+ 	unsigned int pen_jumps;
+ 	unsigned long pen_last;
++	/* 连续弱帧计数：抬笔瞬间幅度会在门限上下抖，连续几帧才算真抬起 */
++	unsigned int pen_weak;
+ 
+ 	/* 设备树给出的 raw -> 面板像素分段线性校准节点 */
+ 	u16 cal_x_raw[NVT_CAL_MAX];

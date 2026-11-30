@@ -1,0 +1,10 @@
+# never commit these
+*.img
+*.img.xz
+*.itb
+*.dtb
+*.ko
+*.o
+dby-w09-panel-data.h
+*-memory*.dtsi
+config/local/

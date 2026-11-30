@@ -1,0 +1,3200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lreykawn <lreykawn@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 17:29:34 +0800
+Subject: [PATCH] power: supply: add dby-w09 charger, gauge and MT5727
+ detection
+
+Three separate devices that the board needs together:
+
+  dby-chg        PM8150B charger wrapper. Adds a charge limit
+                 (50-100 %) with 3 % hysteresis, and registers
+                 red/green LED triggers driven from online+capacity.
+                 The vendor's user-space LED service is not needed and
+                 conflicts: it writes trigger=none and gets EBUSY.
+  dby-fg         Read-only fuel gauge. Replaces pm8150b_battery for
+                 capacity reporting; the charger keeps owning the
+                 hardware.
+  mt5727         Magnetic attach detection for the M-Pencil and the
+                 folio keyboard (accessory_present uevent).
+
+Charging the battery above 90 % is what the user sees as "green";
+below 10 % the trigger goes amber.
+---
+ drivers/power/supply/Kconfig           |   43 +
+ drivers/power/supply/Makefile          |    9 +
+ drivers/power/supply/dby-chg-core.h    |  470 ++++++++
+ drivers/power/supply/dby-chg.c         |  980 +++++++++++++++++
+ drivers/power/supply/dby-fg-core.h     |   97 ++
+ drivers/power/supply/dby-fg-readonly.c |  158 +++
+ drivers/power/supply/mt5727.c          | 1360 ++++++++++++++++++++++++
+ 7 files changed, 3117 insertions(+)
+ create mode 100644 drivers/power/supply/dby-chg-core.h
+ create mode 100644 drivers/power/supply/dby-chg.c
+ create mode 100644 drivers/power/supply/dby-fg-core.h
+ create mode 100644 drivers/power/supply/dby-fg-readonly.c
+ create mode 100644 drivers/power/supply/mt5727.c
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index f0ede1c..e553072 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1186,4 +1186,47 @@ config MACSMC_POWER
+ 
+ 	  Say Y or M here if you have an Apple Silicon based Mac.
+ 
++config DBY_CHG
++	tristate "Huawei MatePad 11 (DBY-W09) PM8150B charging manager"
++	depends on ARCH_QCOM || COMPILE_TEST
++	depends on SPMI
++	depends on IIO
++	help
++	  Guarded charging manager for the PM8150B charger block on the
++	  Huawei MatePad 11 (DBY-W09, SM8250).  It owns the CHGR/BATIF/USBIN/
++	  MISC register blocks, manages the input-current limit, and keeps the
++	  PMIC hardware watchdog petted so the tablet does not power off.
++
++	  The hardware watchdog stays enabled: unloading this driver cuts
++	  power after roughly two minutes.
++
++config DBY_FG_READONLY
++	tristate "Huawei MatePad 11 (DBY-W09) passive PM8150B fuel gauge"
++	depends on ARCH_QCOM || COMPILE_TEST
++	depends on SPMI
++	help
++	  Read-only battery gauge for the Huawei MatePad 11 (DBY-W09).
++	  It samples the PM8150B FG gen4 block passively and reports
++	  capacity, voltage, current and status through power_supply.
++	  It never initialises or calibrates the gauge.
++
++config CHARGER_MT5727
++	tristate "MediaTek MT5727 wireless power transmitter"
++	depends on I2C
++	depends on OF
++	help
++	  The Huawei MatePad 11 (DBY-W09) carries an MT5727 used as a small
++	  wireless power transmitter: one power stage feeds two coils through
++	  an analog switch, one for the magnetic keyboard and one for the
++	  M-Pencil.  The accessories talk Bluetooth for data, so this driver
++	  only keeps the receiver side powered.
++
++	  Ported verbatim from CoWave-Fall's 7.3.1 port (kernel/patches/0005).
++	  Device tree node lives on i2c3 at address 0x2b.
++	  !! UNVERIFIED on this machine: no magnetic keyboard to test with.
++	  Do not report it as working until someone attaches one.
++
++	  To compile this driver as a module, choose M here: the module will
++	  be called mt5727.
++
+ endif # POWER_SUPPLY
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index 31fe4a1..d1161ff 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -133,3 +133,12 @@ obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_smbx.o
+ obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
+ obj-$(CONFIG_MACSMC_POWER)	+= macsmc-power.o
+ obj-$(CONFIG_CHARGER_MAX77759)	+= max77759_charger.o
++obj-$(CONFIG_DBY_CHG)		+= dby_chg.o
++dby_chg-y			:= dby-chg.o
++obj-$(CONFIG_DBY_FG_READONLY)	+= dby_fg_readonly.o
++dby_fg_readonly-y		:= dby-fg-readonly.o
++
++# 磁吸键盘 / M-Pencil 的无线供电发射端。照抄 CoWave-Fall 7.3.1 的 0005 补丁，
++# 驱动本体未改动；本机没有键盘，**未验证**。只取 mt5727，没有跟它一起
++# 引入 pm8150b_battery.c —— 我们用自己的 dby-fg 读电量。
++obj-$(CONFIG_CHARGER_MT5727)	+= mt5727.o
+diff --git a/drivers/power/supply/dby-chg-core.h b/drivers/power/supply/dby-chg-core.h
+new file mode 100644
+index 0000000..4c73476
+--- /dev/null
++++ b/drivers/power/supply/dby-chg-core.h
+@@ -0,0 +1,470 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef DBY_CHG_CORE_H
++#define DBY_CHG_CORE_H
++#ifdef __KERNEL__
++#include <linux/errno.h>
++#include <linux/math64.h>
++#include <linux/types.h>
++#include <linux/compiler.h>
++/*
++ * 充电上限（百分比）。100 = 完全按电压满充判定，与历史行为一致；
++ * < 100 时改按 FG 报的容量判定，到点就停充。默认 100，即不做任何改变。
++ * 定义在 dby-chg.c，通过 /sys/module/dby_chg/parameters/limit_pct 调整。
++ */
++extern int dby_chg_limit_pct;
++typedef s64 dby_therm_s64;
++static inline dby_therm_s64 dby_therm_div(dby_therm_s64 a, dby_therm_s64 b)
++{ return div64_s64(a, b); }
++#else
++#include <errno.h>
++#include <stdint.h>
++/* 脱离内核编译测试时没有 sysfs 可调，固定按满充走 */
++static int dby_chg_limit_pct = 100;
++typedef int64_t dby_therm_s64;
++static inline dby_therm_s64 dby_therm_div(dby_therm_s64 a, dby_therm_s64 b)
++{ return a / b; }
++#endif
++/* Candidate Sunwoda profile interpretation; NOT a validated safety model. */
++#define DBY_THERM_RPU_OHM 30000
++#define DBY_THERM_R0_OHM 10000
++#define DBY_THERM_BETA_K 3435
++#define DBY_THERM_T0_CENTIK 29815
++#define DBY_THERM_Q24 16777216LL
++#define DBY_THERM_Q30 1073741824LL
++
++/* ln(x) Q24: range-reduce to [1,2), then 2*(z+z^3/3+...+z^17/17).
++ * |z| <= 1/3; no floating point, tables, allocation, state or I/O. */
++static inline dby_therm_s64 dby_therm_ln(dby_therm_s64 x)
++{
++	dby_therm_s64 z, z2, term, sum;
++	int exponent = 0, n;
++
++	while (x < DBY_THERM_Q24) { x *= 2; exponent--; }
++	while (x >= 2 * DBY_THERM_Q24) { x /= 2; exponent++; }
++	z = dby_therm_div((x - DBY_THERM_Q24) * DBY_THERM_Q24,
++			 x + DBY_THERM_Q24);
++	z2 = dby_therm_div(z * z, DBY_THERM_Q24);
++	term = sum = z;
++	for (n = 3; n <= 17; n += 2) {
++		term = dby_therm_div(term * z2, DBY_THERM_Q24);
++		sum += dby_therm_div(term, n);
++	}
++	return 2 * sum + (dby_therm_s64)exponent * 11629080; /* ln(2) Q24 */
++}
++
++/* Input/output: microvolts, microvolts, tenths Celsius.
++ * Numeric model domain -100..150 C; this is NOT a safe charging interval.
++ * Exact rails, invalid reference, implausible model output => error;
++ * output is untouched on error. Near-rail faults still need device validation. */
++static inline int dby_batt_therm_decic(int uv, int ref_uv, int *decic)
++{
++	dby_therm_s64 ratio, ln_ratio, inverse, centic;
++
++	if (!decic || ref_uv <= 0 || ref_uv > 10000000)
++		return -EINVAL;
++	if (uv <= 0 || uv >= ref_uv)
++		return -ERANGE;
++	ratio = dby_therm_div((dby_therm_s64)DBY_THERM_RPU_OHM * uv * DBY_THERM_Q24,
++			     (dby_therm_s64)DBY_THERM_R0_OHM * (ref_uv - uv));
++	if (ratio <= 0)
++		return -ERANGE;
++	ln_ratio = dby_therm_ln(ratio);
++	inverse = dby_therm_div(DBY_THERM_Q30 * 100, DBY_THERM_T0_CENTIK)
++		+ dby_therm_div(ln_ratio * 64, DBY_THERM_BETA_K);
++	if (inverse <= 0)
++		return -ERANGE;
++	centic = dby_therm_div(DBY_THERM_Q30 * 100 + inverse / 2, inverse) - 27315;
++	if (centic < -10000 || centic > 15000)
++		return -ERANGE;
++	*decic = (int)dby_therm_div(centic + (centic >= 0 ? 5 : -5), 10);
++	return 0;
++}
++/* All policy thresholds are provisional (U), not battery specifications. */
++#define DBY_CHG_FLOAT_REG 0x1070u
++#define DBY_CHG_FLOAT_VALUE 0x50u
++#define DBY_CHG_PET_REG 0x1643u
++#define DBY_CHG_PET_VALUE 0x01u
++#define DBY_CHG_ENABLE_REG 0x1042u
++#define DBY_CHG_ENABLE_OFF 0x00u
++#define DBY_CHG_ENABLE_ON 0x01u
++#define DBY_CHG_TOGGLE_MS 30000u
++#define DBY_CHG_HOUR_MS 3600000u
++#define DBY_CHG_TOGGLE_LIMIT 12u
++#define DBY_CHG_TEMP_HYST 10
++#define DBY_CHG_VOLT_REENABLE 4400000
++#define DBY_CHG_FIRST_MS 2000u
++#define DBY_CHG_LOG_MS 600000u
++#define DBY_CHG_INTERVAL_MS 30000u
++#define DBY_CHG_SETTLE_MS 2000u
++#define DBY_CHG_FULL_MS 180000u
++#define DBY_CHG_TEMP_MIN 120
++#define DBY_CHG_TEMP_MAX 420
++#define DBY_CHG_VOLT_MAX 4430000
++#define DBY_CHG_FULL_UV 4380000
++#define DBY_CHG_RECHARGE_UV 4250000
++#define DBY_CHG_TERM_UA 200000
++#define DBY_CHG_REF_UV 1875000
++/* 容量上限模式的迟滞：低于上限这么多才重新开始充电，免得在阈值上反复开关 */
++#define DBY_CHG_LIMIT_HYST 3
++
++#define DBY_CHG_ICL_REG 0x1370u
++#define DBY_CHG_ICL_DEFAULT 0x1Eu
++#define DBY_CHG_ICL_MIN 0x0Au
++#define DBY_CHG_ICL_MAX 0x28u
++#define DBY_CHG_ICL_MAX_UA 2000000
++#define DBY_CHG_ICL_9V_MAX_UA 1500000
++#define DBY_CHG_ICL_STEP_UA 50000
++#define DBY_CHG_ALLOW_REG 0x1344u
++#define DBY_CHG_ALLOW_DEFAULT 0x00u
++#define DBY_CHG_ALLOW_9V 0x02u
++#define DBY_CHG_OVR_REG 0x1342u
++#define DBY_CHG_OVR_DEFAULT 0x00u
++#define DBY_CHG_OVR_ON 0x01u
++#define DBY_CHG_OPT_REG 0x1366u
++#define DBY_CHG_OPT_DEFAULT 0x02u
++#define DBY_CHG_OPT_ON 0x01u
++enum dby_chg_source { CHG_SRC_UNKNOWN, CHG_SRC_C, CHG_SRC_PD };
++static inline unsigned int dby_chg_allow_target(int online, int source_online,
++ enum dby_chg_source source, int voltage_uv)
++{
++ return online == 1 && source_online == 1 && source == CHG_SRC_PD &&
++  voltage_uv >= 8500000 ? DBY_CHG_ALLOW_9V : DBY_CHG_ALLOW_DEFAULT;
++}
++/* Zero means no target/write; only confirmed unplug transitions restore.
++ * Contract/Rp values are micro-units from the standard supplier interface. */
++static inline unsigned int dby_chg_icl_target(int online, int was_online,
++ int source_online, enum dby_chg_source source, int voltage_uv, int current_ua)
++{
++ unsigned int target;
++ int limit;
++
++ if (online == 0) return was_online == 1 ? DBY_CHG_ICL_DEFAULT : 0;
++ if (online != 1 || source_online != 1 || voltage_uv <= 0 || current_ua <= 0)
++  return 0;
++ if (source == CHG_SRC_C) {
++  /* Default Rp / PC ports keep firmware automatic current selection. */
++  if (current_ua < 1500000) return 0;
++  return current_ua >= 3000000 ? DBY_CHG_ICL_MAX : DBY_CHG_ICL_DEFAULT;
++ }
++ if (source != CHG_SRC_PD) return 0;
++ if (voltage_uv < 8500000 && voltage_uv != 5000000) return 0;
++ limit = voltage_uv >= 8500000 ? DBY_CHG_ICL_9V_MAX_UA : DBY_CHG_ICL_MAX_UA;
++ if (current_ua < limit) limit = current_ua;
++ target = limit / DBY_CHG_ICL_STEP_UA;
++ if (target < DBY_CHG_ICL_MIN) target = DBY_CHG_ICL_MIN;
++ if (target > DBY_CHG_ICL_MAX) target = DBY_CHG_ICL_MAX;
++ return target;
++}
++
++enum dby_chg_reg { CHG_STATE, CHG_FLAGS, CHG_FLOAT, CHG_HW_TEMP, CHG_USB, CHG_ENABLE, CHG_NREG };
++struct dby_chg_sample {
++ unsigned int reg[CHG_NREG];
++ int error[CHG_NREG];
++ int identity_error, temp_error, voltage_error, current_error, capacity_error;
++ int temp_decic, therm_uv, voltage_uv, current_ua, capacity;
++};
++struct dby_chg_state {
++ unsigned int full, offline_seen, qualifying;
++ unsigned long long first_ms, previous_ms;
++};
++enum dby_chg_reason {
++ CHG_IDENTITY = 1u << 0, CHG_READ = 1u << 1, CHG_BAD_FLOAT = 1u << 2,
++ CHG_ABSENT = 1u << 3, CHG_BAD_HW_TEMP = 1u << 4, CHG_BAD_TEMP = 1u << 5,
++ CHG_BAD_VOLTAGE = 1u << 6, CHG_FULL = 1u << 7,
++ CHG_TOO_SOON = 1u << 9,
++ CHG_WRITE_ERROR = 1u << 11, CHG_STOPPING = 1u << 12, CHG_BAD_ENABLE = 1u << 13,
++ CHG_BUDGET = 1u << 14, CHG_UNOWNED = 1u << 15, CHG_TOGGLE_WAIT = 1u << 16
++};
++/* Explicit values match enum power_supply_status; checked by kernel adapter. */
++enum dby_chg_status { CHG_UNKNOWN, CHG_CHARGING, CHG_DISCHARGING,
++ CHG_NOT_CHARGING, CHG_STATUS_FULL };
++static inline int dby_chg_identity(unsigned int type, unsigned int subtype,
++ unsigned int major, unsigned int minor, unsigned int rev2)
++{ return type == 0x51 && subtype == 0x20 && (major == 1 || major == 2) &&
++ minor == 0 && rev2 == 0; }
++/* Return 1 for exactly one permitted probe write; 0 for no write. */
++static inline int dby_chg_float_action(int read_error, unsigned int value)
++{
++ if (read_error) return -EIO;
++ if (value == 0x55) return 1;
++ return value == DBY_CHG_FLOAT_VALUE ? 0 : -EINVAL;
++}
++static inline unsigned int dby_chg_conditions(const struct dby_chg_sample *s)
++{
++ unsigned int reason = 0;
++ int i;
++ if (s->identity_error) reason |= CHG_IDENTITY;
++ for (i = 0; i < CHG_NREG; i++) if (s->error[i]) reason |= CHG_READ;
++ if (s->temp_error || s->voltage_error || s->current_error || s->capacity_error)
++  reason |= CHG_READ;
++ if (s->error[CHG_FLOAT] || s->reg[CHG_FLOAT] != DBY_CHG_FLOAT_VALUE) reason |= CHG_BAD_FLOAT;
++ if (s->error[CHG_USB] || !(s->reg[CHG_USB] & 1)) reason |= CHG_ABSENT;
++ if (s->error[CHG_HW_TEMP] || s->reg[CHG_HW_TEMP]) reason |= CHG_BAD_HW_TEMP;
++ if (s->temp_error || s->temp_decic < DBY_CHG_TEMP_MIN || s->temp_decic > DBY_CHG_TEMP_MAX)
++  reason |= CHG_BAD_TEMP;
++ if (s->voltage_error || s->voltage_uv <= 0 || s->voltage_uv > DBY_CHG_VOLT_MAX)
++  reason |= CHG_BAD_VOLTAGE;
++ return reason;
++}
++/* One observation starts the dwell; elapsed time must reach >=180 s.
++ * Gaps over 2 intervals (e.g. suspend) break continuity, never count as dwell.
++ * IRQ observations cannot shorten the dwell. qualifying is diagnostic only. */
++static inline void dby_chg_update(struct dby_chg_state *st,
++ const struct dby_chg_sample *s, unsigned long long now)
++{
++ unsigned int online = !s->error[CHG_USB] && (s->reg[CHG_USB] & 1);
++ int limit = READ_ONCE(dby_chg_limit_pct);
++ if (!s->error[CHG_USB] && !online) st->offline_seen = 1;
++ /*
++  * 容量上限模式（limit_pct < 100）。
++  *
++  * 这条分支把「充满」从电压/电流判定换成 FG 的 SOC 判定，同时**必须**
++  * 一并换掉清除条件：80% 时电压仍远低于 RECHARGE_UV，如果沿用原来的
++  * 清除规则，下一拍就会把 full 清掉，变成「充一点→停→再充」的抖动。
++  * 这里改成掉到 limit-3% 才放手，靠迟滞压住来回开关。
++  */
++ if (limit < 100) {
++  if (st->full) {
++   if ((!s->capacity_error && s->capacity <= limit - DBY_CHG_LIMIT_HYST) ||
++       (online && st->offline_seen)) {
++    st->full = 0;
++    st->qualifying = 0;
++   }
++  }
++  if (online) st->offline_seen = 0;
++  if (st->full) return;
++  if (s->capacity_error || s->capacity < limit) {
++   st->qualifying = 0;
++   return;
++  }
++  /* 连着一拍确认再停，单次读数抖动不该中止充电 */
++  if (!st->qualifying || now < st->previous_ms ||
++      now - st->previous_ms > 2 * DBY_CHG_INTERVAL_MS) {
++   st->first_ms = st->previous_ms = now;
++   st->qualifying = 1;
++   return;
++  }
++  if (now != st->previous_ms) {
++   st->previous_ms = now;
++   if (now - st->first_ms >= DBY_CHG_INTERVAL_MS)
++    st->full = 1;
++  }
++  return;
++ }
++ if (st->full && ((!s->voltage_error && s->voltage_uv > 0 &&
++                  s->voltage_uv < DBY_CHG_RECHARGE_UV) ||
++                 (online && st->offline_seen))) {
++  st->full = 0;
++  st->qualifying = 0;
++ }
++ if (online) st->offline_seen = 0;
++ if (st->full) return;
++ if (dby_chg_conditions(s) || s->reg[CHG_ENABLE] != DBY_CHG_ENABLE_ON || s->voltage_uv < DBY_CHG_FULL_UV ||
++     s->current_ua < 0 || s->current_ua >= DBY_CHG_TERM_UA) {
++  st->qualifying = 0;
++  return;
++ }
++ if (!st->qualifying || now < st->previous_ms ||
++     now - st->previous_ms > 2 * DBY_CHG_INTERVAL_MS) {
++  st->first_ms = st->previous_ms = now;
++  st->qualifying = 1;
++  return;
++ }
++ if (now == st->previous_ms) return;
++ st->previous_ms = now;
++ if (st->qualifying != ~0u) st->qualifying++;
++ if (now - st->first_ms >= DBY_CHG_FULL_MS)
++  st->full = 1;
++}
++static inline unsigned int dby_chg_decide(const struct dby_chg_sample *s,
++ const struct dby_chg_state *st, unsigned long long now,
++ unsigned int attempts, unsigned long long last)
++{
++ unsigned int reason = dby_chg_conditions(s) &
++  (CHG_IDENTITY | CHG_READ | CHG_BAD_FLOAT | CHG_ABSENT);
++ (void)st;
++ if (s->reg[CHG_ENABLE] > DBY_CHG_ENABLE_ON) reason |= CHG_BAD_ENABLE;
++ if (attempts && (now < last || now - last < DBY_CHG_INTERVAL_MS)) reason |= CHG_TOO_SOON;
++ return reason;
++}
++static inline int dby_chg_status(const struct dby_chg_sample *s,
++ const struct dby_chg_state *st, int feeding)
++{
++ if (s->error[CHG_USB]) return CHG_NOT_CHARGING;
++ if (!(s->reg[CHG_USB] & 1)) return CHG_DISCHARGING;
++ if (st->full) return !s->capacity_error && s->capacity >= 98 ? CHG_STATUS_FULL : CHG_NOT_CHARGING;
++ if (feeding && !s->error[CHG_ENABLE] && s->reg[CHG_ENABLE] == DBY_CHG_ENABLE_ON && !s->current_error && s->current_ua > 0) return CHG_CHARGING;
++ return CHG_NOT_CHARGING;
++}
++/* Runtime limits form a nonempty re-enable window, including its endpoints. */
++static inline int dby_chg_limits_valid(int low, int high)
++{
++ return low >= DBY_CHG_TEMP_MIN && low <= 350 && high >= 150 &&
++        high <= DBY_CHG_TEMP_MAX && low + 2 * DBY_CHG_TEMP_HYST <= high;
++}
++struct dby_chg_control {
++ unsigned int want_enable, temp_blocked, voltage_blocked;
++ unsigned int owned_off, initial_off, stopped, count, have_toggle;
++ unsigned int remove_attempted;
++ unsigned long long toggles[DBY_CHG_TOGGLE_LIMIT], last_toggle_ms;
++};
++enum dby_chg_action { CHG_KEEP, CHG_OFF, CHG_ON };
++static inline int dby_chg_enable_probe(struct dby_chg_control *c,
++ int error, unsigned int value)
++{
++ if (error) return -EIO;
++ if (value > DBY_CHG_ENABLE_ON) return -EINVAL;
++ c->initial_off = value == DBY_CHG_ENABLE_OFF;
++ return 0;
++}
++/* Sliding window (now - 1 hour, now]; backwards clocks retain all entries. */
++static inline void dby_chg_prune(struct dby_chg_control *c, unsigned long long now)
++{
++ unsigned int i, n = 0;
++ for (i = 0; i < c->count; i++)
++  if (now < c->toggles[i] || now - c->toggles[i] < DBY_CHG_HOUR_MS)
++   c->toggles[n++] = c->toggles[i];
++ c->count = n;
++}
++static inline unsigned int dby_chg_policy(struct dby_chg_control *c,
++ const struct dby_chg_sample *s, const struct dby_chg_state *st, int low, int high)
++{
++ unsigned int reason = dby_chg_conditions(s) & ~CHG_BAD_TEMP;
++ /* Offline/unknown USB must preserve desired state and ownership, including
++  * the worker's preliminary policy evaluation before FULL bookkeeping. */
++ if (reason & CHG_ABSENT) return reason;
++ if (!s->error[CHG_ENABLE] && s->reg[CHG_ENABLE] == DBY_CHG_ENABLE_OFF) {
++  if (!s->temp_error && (s->temp_decic < low + DBY_CHG_TEMP_HYST ||
++                         s->temp_decic > high - DBY_CHG_TEMP_HYST)) c->temp_blocked = 1;
++  if (!s->voltage_error && s->voltage_uv > DBY_CHG_VOLT_REENABLE) c->voltage_blocked = 1;
++ }
++ if (!s->temp_error) {
++  if (!dby_chg_limits_valid(low, high) || s->temp_decic < low || s->temp_decic > high)
++   c->temp_blocked = 1;
++  else if (s->temp_decic >= low + DBY_CHG_TEMP_HYST &&
++           s->temp_decic <= high - DBY_CHG_TEMP_HYST)
++   c->temp_blocked = 0;
++ }
++ if (!s->voltage_error) {
++  if (s->voltage_uv <= 0 || s->voltage_uv > DBY_CHG_VOLT_MAX) c->voltage_blocked = 1;
++  else if (s->voltage_uv <= DBY_CHG_VOLT_REENABLE) c->voltage_blocked = 0;
++ }
++ if (s->temp_error || c->temp_blocked) reason |= CHG_BAD_TEMP;
++ if (c->voltage_blocked) reason |= CHG_BAD_VOLTAGE;
++ if (st->full) reason |= CHG_FULL;
++ if (s->reg[CHG_ENABLE] > DBY_CHG_ENABLE_ON) reason |= CHG_BAD_ENABLE;
++ c->want_enable = !reason;
++ return reason;
++}
++static inline enum dby_chg_action dby_chg_plan(struct dby_chg_control *c,
++ const struct dby_chg_sample *s, const struct dby_chg_state *st,
++ int low, int high, unsigned long long now, unsigned int *reason)
++{
++ *reason = dby_chg_policy(c, s, st, low, high);
++ /* Only confirmed-present runtime transitions consume the sliding budget.
++  * Absence never clears a latched fault or updates transition history. */
++ if (*reason & CHG_ABSENT) { *reason |= c->stopped; return CHG_KEEP; }
++ dby_chg_prune(c, now);
++ if (c->stopped) { *reason |= c->stopped; c->want_enable = 0; return CHG_KEEP; }
++ if (!s->error[CHG_ENABLE] && s->reg[CHG_ENABLE] > DBY_CHG_ENABLE_ON) {
++  c->stopped = CHG_BAD_ENABLE;
++  return CHG_KEEP;
++ }
++ if (*reason & (CHG_READ | CHG_IDENTITY)) return CHG_KEEP;
++ if (s->reg[CHG_ENABLE] == DBY_CHG_ENABLE_ON) {
++  c->initial_off = 0;
++  c->owned_off = 0;
++ }
++ if (c->want_enable == s->reg[CHG_ENABLE]) return CHG_KEEP;
++ if (c->want_enable && !c->owned_off && !c->initial_off) {
++  c->stopped = CHG_UNOWNED; c->want_enable = 0; *reason |= c->stopped;
++  return CHG_KEEP;
++ }
++ if (c->have_toggle && (now < c->last_toggle_ms ||
++                       now - c->last_toggle_ms < DBY_CHG_TOGGLE_MS)) {
++  *reason |= CHG_TOGGLE_WAIT;
++  return CHG_KEEP;
++ }
++ if (c->count >= DBY_CHG_TOGGLE_LIMIT) {
++  c->stopped = CHG_BUDGET; c->want_enable = 0; *reason |= c->stopped;
++  return CHG_KEEP;
++ }
++ return c->want_enable ? CHG_ON : CHG_OFF;
++}
++/* Fresh pre-write read: unknown never writes; changed old value is terminal. */
++static inline int dby_chg_prewrite(struct dby_chg_control *c,
++ enum dby_chg_action action, int error, unsigned int old)
++{
++ if (error) { c->want_enable = 0; return -EIO; }
++ if (old != (action == CHG_ON ? DBY_CHG_ENABLE_OFF : DBY_CHG_ENABLE_ON)) {
++  c->stopped = CHG_BAD_ENABLE; c->want_enable = 0;
++  return -EINVAL;
++ }
++ return 0;
++}
++/* Record at actual write time, before the I/O: ambiguous failures never retry. */
++static inline void dby_chg_toggle_attempt(struct dby_chg_control *c,
++ unsigned long long now)
++{
++ c->toggles[c->count++] = now;
++ c->last_toggle_ms = now;
++ c->have_toggle = 1;
++}
++static inline int dby_chg_toggle_result(struct dby_chg_control *c,
++ enum dby_chg_action action, int error, unsigned int readback)
++{
++ unsigned int expected = action == CHG_ON ? DBY_CHG_ENABLE_ON : DBY_CHG_ENABLE_OFF;
++ if (error || readback != expected) {
++  c->stopped = CHG_WRITE_ERROR; c->want_enable = 0;
++  return -EIO;
++ }
++ c->owned_off = action == CHG_OFF;
++ c->initial_off = 0;
++ return 0;
++}
++/* User-approved exit exception: one ON attempt may bypass runtime limits.
++ * Never retry a failed runtime write; shutdown never calls the write adapter. */
++static inline int dby_chg_remove_allowed(const struct dby_chg_control *c,
++ int evaluated, int shutdown)
++{
++ return !shutdown && evaluated && c->want_enable && c->owned_off &&
++        !c->stopped && !c->remove_attempted;
++}
++/* Diagnostic only: sum observed non-feeding intervals in this USB session.
++ * online: -1 unreadable, 0 absent, 1 present. Unknown never invents a new
++ * session or resets an existing one. This is NOT a watchdog-bite detector,
++ * nor a gate: suspend while previously feeding is not observable here. */
++struct dby_chg_pause {
++ unsigned long long total_ms, since_ms;
++ unsigned int session, paused;
++};
++static inline unsigned long long dby_chg_pause_ms(const struct dby_chg_pause *p,
++ unsigned long long now)
++{
++ return p->total_ms + (p->session && p->paused && now >= p->since_ms ?
++                      now - p->since_ms : 0);
++}
++static inline void dby_chg_pause_update(struct dby_chg_pause *p, int online,
++ int feeding, unsigned long long now)
++{
++ p->total_ms = dby_chg_pause_ms(p, now);
++ if (!online) {
++  p->session = p->paused = 0;
++  p->total_ms = 0;
++ } else {
++  if (online > 0) p->session = 1;
++  p->paused = p->session && !feeding;
++ }
++ p->since_ms = now;
++}
++static inline int dby_chg_online(const struct dby_chg_sample *s)
++{ return s->error[CHG_USB] ? -1 : !!(s->reg[CHG_USB] & 1); }
++/* Event logging deliberately ignores changing numerical samples/counters. */
++static inline int dby_chg_event(int evaluated, int old_online, int online,
++ int old_feeding, int feeding, int old_full, int full,
++ unsigned int old_reason, unsigned int reason)
++{
++ return !evaluated || old_online != online || old_feeding != feeding ||
++        old_full != full || old_reason != reason;
++}
++#endif
+diff --git a/drivers/power/supply/dby-chg.c b/drivers/power/supply/dby-chg.c
+new file mode 100644
+index 0000000..25e2184
+--- /dev/null
++++ b/drivers/power/supply/dby-chg.c
+@@ -0,0 +1,980 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* PM8150B guarded watchdog management; hardware watchdog remains enabled. */
++#include <linux/debugfs.h>
++#include <linux/iio/consumer.h>
++#include <linux/interrupt.h>
++#include <linux/leds.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/power_supply.h>
++#include <linux/regmap.h>
++#include <linux/seq_file.h>
++#include <linux/spmi.h>
++#include <linux/timekeeping.h>
++#include <linux/workqueue.h>
++#include <soc/qcom/qcom-spmi-pmic.h>
++#include "dby-chg-core.h"
++
++static int temp_min_decic = DBY_CHG_TEMP_MIN;
++static int temp_max_decic = DBY_CHG_TEMP_MAX;
++static DEFINE_MUTEX(chg_limits_lock);
++static int chg_set_limit(const char *value, const struct kernel_param *kp)
++{
++	int proposed, low, high, ret = kstrtoint(value, 0, &proposed);
++
++	if (ret)
++		return ret;
++	mutex_lock(&chg_limits_lock);
++	low = kp->arg == &temp_min_decic ? proposed : temp_min_decic;
++	high = kp->arg == &temp_max_decic ? proposed : temp_max_decic;
++	if (!dby_chg_limits_valid(low, high))
++		ret = -EINVAL;
++	else
++		WRITE_ONCE(*(int *)kp->arg, proposed);
++	mutex_unlock(&chg_limits_lock);
++	return ret;
++}
++static const struct kernel_param_ops chg_limit_ops = {
++	.set = chg_set_limit, .get = param_get_int,
++};
++module_param_cb(temp_min_decic, &chg_limit_ops, &temp_min_decic, 0600);
++module_param_cb(temp_max_decic, &chg_limit_ops, &temp_max_decic, 0600);
++MODULE_PARM_DESC(temp_min_decic, "Test lower temperature bound, 120..350 deciC");
++MODULE_PARM_DESC(temp_max_decic, "Test upper temperature bound, 150..420 deciC");
++
++/*
++ * 充电上限：长期插着当桌面用的场景，一直顶在 100% 对电池不友好。
++ * 100 表示保持原有行为（按电压/电流判定满充），50..99 改成到点停充。
++ * 用 0644 是为了让用户态服务（matepad-charge-limit）开机按偏好写回。
++ */
++int dby_chg_limit_pct = 100;
++static int chg_set_limit_pct(const char *value, const struct kernel_param *kp)
++{
++	int v, ret = kstrtoint(value, 0, &v);
++
++	if (ret)
++		return ret;
++	if (v < 50 || v > 100)
++		return -EINVAL;
++	WRITE_ONCE(*(int *)kp->arg, v);
++	return 0;
++}
++static const struct kernel_param_ops chg_limit_pct_ops = {
++	.set = chg_set_limit_pct, .get = param_get_int,
++};
++module_param_cb(limit_pct, &chg_limit_pct_ops, &dby_chg_limit_pct, 0644);
++MODULE_PARM_DESC(limit_pct, "Stop charging at this state of charge, 50..100 (100 = full)");
++
++struct dby_chg_icl {
++	unsigned int reg, writes, errors;
++	unsigned int allow_reg, allow_writes;
++	unsigned int ovr_reg, ovr_writes, opt_reg, opt_writes;
++	int ovr_read_error, ovr_error, opt_read_error, opt_error;
++	int allow_read_error, allow_error;
++	int read_error, error, supplier_error, source_online, voltage_uv, current_ua;
++	int last_online;
++	enum dby_chg_source source;
++	bool stopped, recovery_attempted;
++};
++struct dby_chg_snapshot {
++	struct dby_chg_sample sample;
++	struct dby_chg_state state;
++	struct dby_chg_control control;
++	struct dby_chg_pause pause;
++	struct dby_chg_icl icl;
++	u64 sampled_ms;
++	unsigned int reason, attempts, pets, write_errors;
++	int write_error;
++	bool evaluated, feeding;
++};
++struct dby_chg {
++	struct device *dev;
++	struct regmap *map;
++	struct iio_channel *therm;
++	struct power_supply *psy;
++	struct delayed_work work;
++	struct mutex operation_lock;
++	spinlock_t status_lock;
++	bool stopping;
++	bool settle_pending;
++	u64 settle_at_ms;
++	u64 start_ms, last_attempt_ms, last_log_ms;
++	struct dby_chg_snapshot latest;
++	struct dentry *debug_dir;
++	struct led_trigger *red, *green;
++	unsigned int red_brightness, green_brightness;
++};
++static const unsigned int sample_regs[CHG_NREG] = {
++	0x1006, 0x1007, 0x1070, 0x1206, 0x1306, 0x1042
++};
++static u64 chg_now(struct dby_chg *chg)
++{
++	return div_u64(ktime_get_boottime_ns(), NSEC_PER_MSEC) - chg->start_ms;
++}
++static int chg_identity(struct dby_chg *chg)
++{
++	const struct qcom_spmi_pmic *p = qcom_pmic_get(chg->dev);
++
++	if (IS_ERR(p))
++		return PTR_ERR(p);
++	return dby_chg_identity(p->type, p->subtype, p->major, p->minor, p->rev2)
++		? 0 : -ENODEV;
++}
++static void chg_fg_sample(struct dby_chg_sample *s)
++{
++	struct power_supply *fg = power_supply_get_by_name("dby-fg");
++	union power_supply_propval value;
++
++	s->voltage_error = s->current_error = s->capacity_error = -ENODEV;
++	if (!fg)
++		return;
++	s->voltage_error = power_supply_get_property(fg, POWER_SUPPLY_PROP_VOLTAGE_NOW, &value);
++	if (!s->voltage_error)
++		s->voltage_uv = value.intval;
++	s->current_error = power_supply_get_property(fg, POWER_SUPPLY_PROP_CURRENT_NOW, &value);
++	if (!s->current_error)
++		s->current_ua = value.intval;
++	s->capacity_error = power_supply_get_property(fg, POWER_SUPPLY_PROP_CAPACITY, &value);
++	if (!s->capacity_error) {
++		s->capacity = value.intval;
++		if (s->capacity < 0 || s->capacity > 100)
++			s->capacity_error = -ERANGE;
++	}
++	power_supply_put(fg);
++}
++static void chg_sample(struct dby_chg *chg, struct dby_chg_sample *s)
++{
++	int i;
++
++	memset(s, 0, sizeof(*s));
++	s->identity_error = chg_identity(chg);
++	if (!s->identity_error && !chg->map)
++		s->identity_error = -ENODEV;
++	for (i = 0; i < CHG_NREG; i++)
++		s->error[i] = s->identity_error ?: regmap_read(chg->map, sample_regs[i], &s->reg[i]);
++	chg_fg_sample(s);
++	/* ADC5 SCALE_HW_CALIB_DEFAULT processed output is already microvolts.
++	 * Do not multiply by 1000 as for generic IIO millivolt providers. */
++	s->temp_error = iio_read_channel_processed(chg->therm, &s->therm_uv);
++	if (!s->temp_error)
++		s->temp_error = dby_batt_therm_decic(s->therm_uv, DBY_CHG_REF_UV, &s->temp_decic);
++}
++static struct dby_chg_snapshot chg_snapshot(struct dby_chg *chg)
++{
++	struct dby_chg_snapshot s;
++
++	spin_lock(&chg->status_lock);
++	s = chg->latest;
++	spin_unlock(&chg->status_lock);
++	return s;
++}
++static void chg_publish(struct dby_chg *chg, const struct dby_chg_snapshot *s)
++{
++	spin_lock(&chg->status_lock);
++	chg->latest = *s;
++	spin_unlock(&chg->status_lock);
++}
++static void chg_notify(struct dby_chg *chg)
++{
++	struct power_supply *fg;
++
++	power_supply_changed(chg->psy);
++	/* Battery consumers also need an event when delegated STATUS changes. */
++	fg = power_supply_get_by_name("dby-fg");
++	if (fg) {
++		power_supply_changed(fg);
++		power_supply_put(fg);
++	}
++}
++/* operation_lock held; LPG max=511, stock ratios 70/255 and 120/255. */
++static void chg_led_set(struct dby_chg *chg, unsigned int red, unsigned int green)
++{
++	if (red != chg->red_brightness) {
++		led_trigger_event(chg->red, red);
++		chg->red_brightness = red;
++	}
++	if (green != chg->green_brightness) {
++		led_trigger_event(chg->green, green);
++		chg->green_brightness = green;
++	}
++}
++static void chg_led_update(struct dby_chg *chg, const struct dby_chg_sample *s)
++{
++	struct power_supply *fg;
++	union power_supply_propval status;
++	int ret, online = dby_chg_online(s);
++
++	if (online < 0 || s->capacity_error)
++		return;
++	fg = power_supply_get_by_name("dby-fg");
++	if (!fg)
++		return;
++	/* Read after publishing: FG delegates STATUS to our current snapshot. */
++	ret = power_supply_get_property(fg, POWER_SUPPLY_PROP_STATUS, &status);
++	power_supply_put(fg);
++	if (ret || status.intval == POWER_SUPPLY_STATUS_UNKNOWN)
++		return;
++	if (!online)
++		chg_led_set(chg, 0, 0);
++	else if (status.intval == POWER_SUPPLY_STATUS_FULL || s->capacity >= 90)
++		chg_led_set(chg, 0, 240);
++	else if (s->capacity < 10)
++		chg_led_set(chg, 140, 0);
++	else
++		chg_led_set(chg, 140, 240);
++}
++static void chg_led_unregister(void *data)
++{
++	struct dby_chg *chg = data;
++
++	led_trigger_unregister_simple(chg->green);
++	led_trigger_unregister_simple(chg->red);
++}
++static const char *chg_source_name(enum dby_chg_source source)
++{
++	return source == CHG_SRC_C ? "C" : source == CHG_SRC_PD ? "PD" : "unknown";
++}
++static void chg_supplier_sample(struct dby_chg *chg, struct dby_chg_icl *icl)
++{
++	union power_supply_propval online, type, voltage, amperage;
++	int ret;
++
++	icl->source = CHG_SRC_UNKNOWN;
++	icl->source_online = icl->voltage_uv = icl->current_ua = 0;
++	ret = power_supply_get_property_from_supplier(chg->psy, POWER_SUPPLY_PROP_ONLINE, &online);
++	if (!ret)
++		ret = power_supply_get_property_from_supplier(chg->psy, POWER_SUPPLY_PROP_USB_TYPE, &type);
++	if (!ret)
++		ret = power_supply_get_property_from_supplier(chg->psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &voltage);
++	if (!ret)
++		ret = power_supply_get_property_from_supplier(chg->psy, POWER_SUPPLY_PROP_CURRENT_MAX, &amperage);
++	icl->supplier_error = ret;
++	if (ret)
++		return;
++	icl->source_online = online.intval;
++	icl->voltage_uv = voltage.intval;
++	icl->current_ua = amperage.intval;
++	if (type.intval == POWER_SUPPLY_USB_TYPE_C)
++		icl->source = CHG_SRC_C;
++	else if (online.intval == 1 &&
++		 (type.intval == POWER_SUPPLY_USB_TYPE_PD ||
++		  type.intval == POWER_SUPPLY_USB_TYPE_PD_PPS ||
++		  type.intval == POWER_SUPPLY_USB_TYPE_PD_SPR_AVS ||
++		  type.intval == POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS))
++		icl->source = CHG_SRC_PD;
++	/* USB_TYPE describes source capabilities; ONLINE 1 is a fixed contract.
++	 * ONLINE 2/3 (active PPS/AVS) must not enter the fixed-PDO policy. */
++}
++/* operation_lock held. All normal and recovery ICL writes share this site. */
++static int chg_icl_set(struct dby_chg *chg, struct dby_chg_snapshot *s,
++		       unsigned int target)
++{
++	struct dby_chg_icl *icl = &s->icl;
++	int ret;
++
++	BUILD_BUG_ON(DBY_CHG_ICL_REG != 0x1370 || DBY_CHG_ICL_MIN != 0x0a ||
++		     DBY_CHG_ICL_MAX != 0x28 || DBY_CHG_ICL_DEFAULT != 0x1e);
++	if (target < DBY_CHG_ICL_MIN || target > DBY_CHG_ICL_MAX)
++		return -EINVAL;
++	ret = chg_identity(chg);
++	if (!ret && !chg->map)
++		ret = -ENODEV;
++	if (!ret)
++		ret = regmap_read(chg->map, DBY_CHG_ICL_REG, &icl->reg);
++	icl->read_error = ret;
++	if (ret) {
++		icl->errors++;
++		icl->stopped = true;
++		return ret;
++	}
++	if (icl->reg == target)
++		return 0;
++	icl->writes++;
++	ret = regmap_write(chg->map, DBY_CHG_ICL_REG, target);
++	if (!ret) {
++		ret = regmap_read(chg->map, DBY_CHG_ICL_REG, &icl->reg);
++		icl->read_error = ret;
++		if (!ret && icl->reg != target)
++			ret = -EIO;
++	} else {
++		/* The cached byte cannot describe an ambiguous write result. */
++		icl->read_error = ret;
++	}
++	if (ret) {
++		s->write_errors++;
++		icl->errors++;
++		icl->stopped = true;
++	}
++	return ret;
++}
++/* operation_lock held; the sole allowance write site accepts only 00/02. */
++static int chg_allow_set(struct dby_chg *chg, struct dby_chg_snapshot *s,
++			 unsigned int target)
++{
++	struct dby_chg_icl *icl = &s->icl;
++	int ret;
++
++	BUILD_BUG_ON(DBY_CHG_ALLOW_REG != 0x1344 ||
++		     DBY_CHG_ALLOW_DEFAULT != 0x00 || DBY_CHG_ALLOW_9V != 0x02);
++	if (target != DBY_CHG_ALLOW_DEFAULT && target != DBY_CHG_ALLOW_9V)
++		return -EINVAL;
++	ret = chg_identity(chg);
++	if (!ret && !chg->map)
++		ret = -ENODEV;
++	if (!ret)
++		ret = regmap_read(chg->map, DBY_CHG_ALLOW_REG, &icl->allow_reg);
++	icl->allow_read_error = ret;
++	if (ret) {
++		icl->errors++;
++		icl->stopped = true;
++		return ret;
++	}
++	if (icl->allow_reg == target)
++		return 0;
++	icl->allow_writes++;
++	ret = regmap_write(chg->map, DBY_CHG_ALLOW_REG, target);
++	if (!ret) {
++		ret = regmap_read(chg->map, DBY_CHG_ALLOW_REG, &icl->allow_reg);
++		icl->allow_read_error = ret;
++		if (!ret && icl->allow_reg != target)
++			ret = -EIO;
++	} else {
++		icl->allow_read_error = ret;
++	}
++	if (ret) {
++		s->write_errors++;
++		icl->errors++;
++		icl->stopped = true;
++	}
++	return ret;
++}
++/* operation_lock held; 0x1342 accepts only its default and ON values. */
++static int chg_ovr_set(struct dby_chg *chg, struct dby_chg_snapshot *s,
++			 unsigned int target)
++{
++	struct dby_chg_icl *icl = &s->icl;
++	int ret;
++
++	BUILD_BUG_ON(DBY_CHG_OVR_REG != 0x1342 ||
++		     DBY_CHG_OVR_DEFAULT != 0x00 || DBY_CHG_OVR_ON != 0x01);
++	if (target != DBY_CHG_OVR_DEFAULT && target != DBY_CHG_OVR_ON)
++		return -EINVAL;
++	ret = chg_identity(chg);
++	if (!ret && !chg->map)
++		ret = -ENODEV;
++	if (!ret)
++		ret = regmap_read(chg->map, DBY_CHG_OVR_REG, &icl->ovr_reg);
++	icl->ovr_read_error = ret;
++	if (ret) {
++		icl->errors++;
++		icl->stopped = true;
++		return ret;
++	}
++	if (icl->ovr_reg == target)
++		return 0;
++	icl->ovr_writes++;
++	ret = regmap_write(chg->map, DBY_CHG_OVR_REG, target);
++	if (!ret) {
++		ret = regmap_read(chg->map, DBY_CHG_OVR_REG, &icl->ovr_reg);
++		icl->ovr_read_error = ret;
++		if (!ret && icl->ovr_reg != target)
++			ret = -EIO;
++	} else {
++		icl->ovr_read_error = ret;
++	}
++	if (ret) {
++		s->write_errors++;
++		icl->errors++;
++		icl->stopped = true;
++	}
++	return ret;
++}
++/* operation_lock held; 0x1366 accepts only its default and ON values. */
++static int chg_opt_set(struct dby_chg *chg, struct dby_chg_snapshot *s,
++			 unsigned int target)
++{
++	struct dby_chg_icl *icl = &s->icl;
++	int ret;
++
++	BUILD_BUG_ON(DBY_CHG_OPT_REG != 0x1366 ||
++		     DBY_CHG_OPT_DEFAULT != 0x02 || DBY_CHG_OPT_ON != 0x01);
++	if (target != DBY_CHG_OPT_DEFAULT && target != DBY_CHG_OPT_ON)
++		return -EINVAL;
++	ret = chg_identity(chg);
++	if (!ret && !chg->map)
++		ret = -ENODEV;
++	if (!ret)
++		ret = regmap_read(chg->map, DBY_CHG_OPT_REG, &icl->opt_reg);
++	icl->opt_read_error = ret;
++	if (ret) {
++		icl->errors++;
++		icl->stopped = true;
++		return ret;
++	}
++	if (icl->opt_reg == target)
++		return 0;
++	icl->opt_writes++;
++	ret = regmap_write(chg->map, DBY_CHG_OPT_REG, target);
++	if (!ret) {
++		ret = regmap_read(chg->map, DBY_CHG_OPT_REG, &icl->opt_reg);
++		icl->opt_read_error = ret;
++		if (!ret && icl->opt_reg != target)
++			ret = -EIO;
++	} else {
++		icl->opt_read_error = ret;
++	}
++	if (ret) {
++		s->write_errors++;
++		icl->errors++;
++		icl->stopped = true;
++	}
++	return ret;
++}
++static void chg_icl_restore(struct dby_chg *chg, struct dby_chg_snapshot *s)
++{
++	/* One ordered recovery sequence, including failed reads. Each setter
++	 * is attempted once even if earlier steps fail; no later retries. */
++	if (s->icl.recovery_attempted)
++		return;
++	s->icl.recovery_attempted = true;
++	s->icl.allow_error = chg_allow_set(chg, s, DBY_CHG_ALLOW_DEFAULT);
++	s->icl.ovr_error = chg_ovr_set(chg, s, DBY_CHG_OVR_DEFAULT);
++	s->icl.opt_error = chg_opt_set(chg, s, DBY_CHG_OPT_DEFAULT);
++	s->icl.error = chg_icl_set(chg, s, DBY_CHG_ICL_DEFAULT);
++}
++static void chg_icl_update(struct dby_chg *chg, struct dby_chg_snapshot *s)
++{
++	struct dby_chg_icl *icl = &s->icl;
++	int online = dby_chg_online(&s->sample);
++	unsigned int target, allow;
++	int ret;
++
++	chg_supplier_sample(chg, icl);
++	icl->read_error = s->sample.identity_error ?: regmap_read(chg->map, DBY_CHG_ICL_REG, &icl->reg);
++	icl->allow_read_error = s->sample.identity_error ?:
++		regmap_read(chg->map, DBY_CHG_ALLOW_REG, &icl->allow_reg);
++	icl->ovr_read_error = s->sample.identity_error ?:
++		regmap_read(chg->map, DBY_CHG_OVR_REG, &icl->ovr_reg);
++	icl->opt_read_error = s->sample.identity_error ?:
++		regmap_read(chg->map, DBY_CHG_OPT_REG, &icl->opt_reg);
++	if (icl->stopped)
++		return;
++	target = dby_chg_icl_target(online, icl->last_online,
++		icl->source_online, icl->source, icl->voltage_uv, icl->current_ua);
++	allow = dby_chg_allow_target(online, icl->source_online,
++		icl->source, icl->voltage_uv);
++	if (online == 1 && target) {
++		/* Clear a previous 9 V allowance before raising a 5 V limit. */
++		ret = 0;
++		if (allow == DBY_CHG_ALLOW_DEFAULT)
++			ret = icl->allow_error = chg_allow_set(chg, s, allow);
++		if (!ret)
++			ret = icl->error = chg_icl_set(chg, s, target);
++		if (!ret)
++			ret = icl->opt_error = chg_opt_set(chg, s, DBY_CHG_OPT_ON);
++		if (!ret)
++			ret = icl->ovr_error = chg_ovr_set(chg, s, DBY_CHG_OVR_ON);
++		/* Never accept 9 V before current and override are read back. */
++		if (!ret && allow == DBY_CHG_ALLOW_9V)
++			ret = icl->allow_error = chg_allow_set(chg, s, allow);
++	} else {
++		ret = icl->allow_error = chg_allow_set(chg, s, DBY_CHG_ALLOW_DEFAULT);
++		if (!ret)
++			ret = icl->ovr_error = chg_ovr_set(chg, s, DBY_CHG_OVR_DEFAULT);
++		if (!ret)
++			ret = icl->opt_error = chg_opt_set(chg, s, DBY_CHG_OPT_DEFAULT);
++		if (!ret && online == 0 && target)
++			ret = icl->error = chg_icl_set(chg, s, target);
++	}
++	/* Record a handled transition or a terminal management failure. */
++	if (online >= 0 && (!ret || icl->stopped))
++		icl->last_online = online;
++	if (icl->stopped) {
++		chg_icl_restore(chg, s);
++		dev_warn(chg->dev, "ICL/allowance management stopped: error=%d recovery_allow_error=%d recovery_ovr_error=%d recovery_opt_error=%d recovery_icl_error=%d; charger control unchanged\n",
++			 ret, icl->allow_error, icl->ovr_error, icl->opt_error, icl->error);
++	}
++}
++/* Keep the fixed write operands visible as separate audited call sites. */
++static noinline int chg_enable_off(struct dby_chg *chg)
++{
++	BUILD_BUG_ON(DBY_CHG_ENABLE_REG != 0x1042 || DBY_CHG_ENABLE_OFF != 0x00);
++	return regmap_write(chg->map, DBY_CHG_ENABLE_REG, DBY_CHG_ENABLE_OFF);
++}
++static noinline int chg_enable_on(struct dby_chg *chg)
++{
++	BUILD_BUG_ON(DBY_CHG_ENABLE_REG != 0x1042 || DBY_CHG_ENABLE_ON != 0x01);
++	return regmap_write(chg->map, DBY_CHG_ENABLE_REG, DBY_CHG_ENABLE_ON);
++}
++/* operation_lock held; action was authorized by plan or bounded remove gate.
++ * Read failures before a write are transient; write/readback faults are terminal. */
++static int chg_toggle(struct dby_chg *chg, struct dby_chg_snapshot *s,
++                      enum dby_chg_action action, bool removing)
++{
++	unsigned int old = 0, readback = 0;
++	int ret;
++
++	ret = chg_identity(chg);
++	if (ret || !chg->map) {
++		s->control.want_enable = 0;
++		s->reason |= CHG_IDENTITY;
++		return -ENODEV;
++	}
++	ret = regmap_read(chg->map, DBY_CHG_ENABLE_REG, &old);
++	ret = dby_chg_prewrite(&s->control, action, ret, old);
++	if (ret) {
++		s->reason |= ret == -EINVAL ? CHG_BAD_ENABLE : CHG_READ;
++		return ret;
++	}
++	if (!removing)
++		dby_chg_toggle_attempt(&s->control, chg_now(chg));
++	ret = action == CHG_ON ? chg_enable_on(chg) : chg_enable_off(chg);
++	if (!ret)
++		ret = regmap_read(chg->map, DBY_CHG_ENABLE_REG, &readback);
++	s->write_error = dby_chg_toggle_result(&s->control, action, ret, readback);
++	if (s->write_error) {
++		s->write_errors++;
++		s->reason |= CHG_WRITE_ERROR;
++		return s->write_error;
++	}
++	s->sample.reg[CHG_ENABLE] = readback;
++	return 0;
++}
++static void chg_evaluate(struct dby_chg *chg, bool from_work)
++{
++	struct dby_chg_snapshot s, old;
++	u64 now;
++	bool event, summary;
++	enum dby_chg_action action;
++	unsigned int pet_reason;
++	int low, high, toggle_error = 0;
++
++	mutex_lock(&chg->operation_lock);
++	if (chg->stopping) {
++		mutex_unlock(&chg->operation_lock);
++		return;
++	}
++	s = old = chg_snapshot(chg);
++	chg_sample(chg, &s.sample);
++	now = chg_now(chg);
++	mutex_lock(&chg_limits_lock);
++	low = temp_min_decic;
++	high = temp_max_decic;
++	mutex_unlock(&chg_limits_lock);
++	if (dby_chg_policy(&s.control, &s.sample, &s.state, low, high))
++		s.state.qualifying = 0;
++	dby_chg_update(&s.state, &s.sample, now);
++	s.feeding = false;
++	s.write_error = 0;
++	/* Plan at the latest clock; fresh identity/old-value reads precede toggles. */
++	now = chg_now(chg);
++	action = dby_chg_plan(&s.control, &s.sample, &s.state, low, high, now, &s.reason);
++	if (action != CHG_KEEP)
++		toggle_error = chg_toggle(chg, &s, action, false);
++	now = chg_now(chg);
++	pet_reason = dby_chg_decide(&s.sample, &s.state, now,
++                             s.attempts, chg->last_attempt_ms);
++	/* An early IRQ samples policy without inventing a feeding failure.
++	 * A recent successful pet remains valid across a brief unplug/replug;
++	 * every current health gate and the terminal fault latch still apply. */
++	if (pet_reason == CHG_TOO_SOON && !toggle_error && !s.control.stopped &&
++	    s.pets)
++		s.feeding = true;
++	s.reason |= pet_reason | s.control.stopped;
++	if (!pet_reason && !toggle_error && !s.control.stopped) {
++		BUILD_BUG_ON(DBY_CHG_PET_REG != 0x1643 || DBY_CHG_PET_VALUE != 0x01);
++		chg->last_attempt_ms = now;
++		s.attempts++;
++		s.write_error = regmap_write(chg->map, DBY_CHG_PET_REG, DBY_CHG_PET_VALUE);
++		if (s.write_error) {
++			s.write_errors++;
++			s.reason |= CHG_WRITE_ERROR;
++			s.control.stopped = CHG_WRITE_ERROR;
++			s.control.want_enable = 0;
++		} else {
++			s.pets++;
++			s.feeding = true;
++		}
++	}
++	/* Independent ICL errors must not change enable policy or pet gates. */
++	chg_icl_update(chg, &s);
++	s.sampled_ms = chg_now(chg);
++	s.evaluated = true;
++	dby_chg_pause_update(&s.pause, dby_chg_online(&s.sample), s.feeding, s.sampled_ms);
++	chg_publish(chg, &s);
++	chg_led_update(chg, &s.sample);
++	event = dby_chg_event(old.evaluated, dby_chg_online(&old.sample),
++		 dby_chg_online(&s.sample), old.feeding, s.feeding,
++		 old.state.full, s.state.full, old.reason, s.reason) ||
++		old.sample.reg[CHG_ENABLE] != s.sample.reg[CHG_ENABLE] ||
++		old.icl.reg != s.icl.reg || old.icl.allow_reg != s.icl.allow_reg ||
++		old.icl.ovr_reg != s.icl.ovr_reg || old.icl.opt_reg != s.icl.opt_reg ||
++		old.icl.source != s.icl.source ||
++		old.icl.voltage_uv != s.icl.voltage_uv || old.icl.current_ua != s.icl.current_ua ||
++		old.icl.errors != s.icl.errors;
++	summary = s.sampled_ms - chg->last_log_ms >= DBY_CHG_LOG_MS;
++	if (event || summary || s.write_error)
++		dev_info(chg->dev, "event=%u summary=%u elapsed_ms=%llu online=%d feeding=%u reason=%#x pets=%u write_errors=%u write_error=%d temp_decic=%d voltage_uv=%d current_ua=%d full=%u enable_reg=%02x want_enable=%u manage_stopped_reason=%#x icl_reg=%02x src=%s contract_mv=%d contract_ma=%d icl_writes=%u icl_stopped=%u icl_read_error=%d icl_error=%d allow_reg=%02x allow_writes=%u allow_read_error=%d allow_error=%d ovr_reg=%02x opt_reg=%02x ovr_writes=%u opt_writes=%u ovr_read_error=%d opt_read_error=%d ovr_error=%d opt_error=%d\n",
++			 event, summary, s.sampled_ms, dby_chg_online(&s.sample), s.feeding,
++			 s.reason, s.pets, s.write_errors, s.write_error, s.sample.temp_decic,
++			 s.sample.voltage_uv, s.sample.current_ua, s.state.full,
++			s.sample.reg[CHG_ENABLE], s.control.want_enable, s.control.stopped,
++			s.icl.reg, chg_source_name(s.icl.source), s.icl.voltage_uv / 1000,
++			s.icl.current_ua / 1000, s.icl.writes, s.icl.stopped,
++			s.icl.read_error, s.icl.error, s.icl.allow_reg, s.icl.allow_writes,
++			s.icl.allow_read_error, s.icl.allow_error,
++			s.icl.ovr_reg, s.icl.opt_reg, s.icl.ovr_writes, s.icl.opt_writes,
++			s.icl.ovr_read_error, s.icl.opt_read_error, s.icl.ovr_error, s.icl.opt_error);
++	if (summary)
++		chg->last_log_ms = s.sampled_ms;
++	/* Suspend stops petting. After a watchdog bite, USB must be replugged
++	 * (device observation 2026-11-05); petting alone cannot restart charging. */
++	if (from_work && !chg->stopping) {
++		unsigned int delay = DBY_CHG_INTERVAL_MS;
++		u64 scheduled_at = chg_now(chg);
++
++		if (chg->settle_pending)
++			chg->settle_at_ms = scheduled_at + DBY_CHG_SETTLE_MS;
++		chg->settle_pending = false;
++		if (chg->settle_at_ms > scheduled_at)
++			delay = chg->settle_at_ms - scheduled_at;
++		else
++			chg->settle_at_ms = 0;
++		/* This sample covers IRQs received before taking operation_lock.
++		 * Replace any queued immediate run with the single settle sample.
++		 * Later IRQs set the flag again and restart the sequence. Bark
++		 * neither consumes the flag nor changes the work deadline.
++		 * Supplier events do not create a settle sample, but an existing
++		 * IRQ-set deadline must survive their intervening evaluation. */
++		mod_delayed_work(system_freezable_wq, &chg->work, msecs_to_jiffies(delay));
++	}
++	mutex_unlock(&chg->operation_lock);
++	chg_notify(chg);
++}
++static void chg_work(struct work_struct *work)
++{
++	struct dby_chg *chg = container_of(to_delayed_work(work), struct dby_chg, work);
++
++	chg_evaluate(chg, true);
++}
++static void chg_external_power_changed(struct power_supply *psy)
++{
++	struct dby_chg *chg = power_supply_get_drvdata(psy);
++
++	mutex_lock(&chg->operation_lock);
++	if (!chg->stopping)
++		mod_delayed_work(system_freezable_wq, &chg->work, 0);
++	mutex_unlock(&chg->operation_lock);
++}
++static irqreturn_t chg_changed_irq(int irq, void *data)
++{
++	struct dby_chg *chg = data;
++
++	mutex_lock(&chg->operation_lock);
++	if (!chg->stopping) {
++		chg->settle_pending = true;
++		mod_delayed_work(system_freezable_wq, &chg->work, 0);
++	}
++	mutex_unlock(&chg->operation_lock);
++	return IRQ_HANDLED;
++}
++static irqreturn_t chg_bark_irq(int irq, void *data)
++{
++	struct dby_chg *chg = data;
++
++	dev_warn_once(chg->dev, "wdog-bark: checking health before watchdog pet\n");
++	/* Fresh reads, policy, pet spacing and fault latch share the worker path. */
++	chg_evaluate(chg, false);
++	return IRQ_HANDLED;
++}
++static int chg_request_irqs(struct platform_device *pdev, struct dby_chg *chg)
++{
++	static const char * const names[] = {
++		"chg-state-change", "usbin-plugin", "wdog-bark",
++	};
++	int irqs[ARRAY_SIZE(names)], i, ret;
++
++	/* Old DTBs have no resources. Do not leave a partial IRQ set enabled. */
++	for (i = 0; i < ARRAY_SIZE(names); i++) {
++		irqs[i] = platform_get_irq_byname(pdev, names[i]);
++		if (irqs[i] == -EPROBE_DEFER) {
++			dev_info(chg->dev, "IRQ '%s' deferring probe\n", names[i]);
++			return -EPROBE_DEFER;
++		}
++		if (irqs[i] < 0)
++			goto polling;
++	}
++	for (i = 0; i < ARRAY_SIZE(names); i++) {
++		ret = devm_request_threaded_irq(chg->dev, irqs[i], NULL,
++			i == 2 ? chg_bark_irq : chg_changed_irq,
++			IRQF_ONESHOT, names[i], chg);
++		if (ret) {
++			while (i-- > 0)
++				devm_free_irq(chg->dev, irqs[i], chg);
++			return dev_err_probe(chg->dev, ret, "cannot request charger IRQs\n");
++		}
++	}
++	dev_info(chg->dev, "three charger IRQs active; 30-second periodic sampling\n");
++	return 0;
++polling:
++	dev_info(chg->dev, "charger IRQs unavailable; using 30-second polling\n");
++	return 0;
++}
++static enum power_supply_property chg_properties[] = {
++	POWER_SUPPLY_PROP_ONLINE, POWER_SUPPLY_PROP_STATUS,
++};
++static int chg_get(struct power_supply *psy, enum power_supply_property prop,
++		   union power_supply_propval *val)
++{
++	struct dby_chg *chg = power_supply_get_drvdata(psy);
++	struct dby_chg_snapshot s = chg_snapshot(chg);
++	u64 now = chg_now(chg);
++	bool fresh = s.evaluated && now >= s.sampled_ms &&
++		now - s.sampled_ms <= 2 * DBY_CHG_INTERVAL_MS;
++
++	switch (prop) {
++	case POWER_SUPPLY_PROP_ONLINE:
++		if (!fresh || s.sample.error[CHG_USB])
++			return -ENODATA;
++		val->intval = !!(s.sample.reg[CHG_USB] & 1);
++		return 0;
++	case POWER_SUPPLY_PROP_STATUS:
++		if (!fresh) {
++			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
++			return 0;
++		}
++		val->intval = dby_chg_status(&s.sample, &s.state,
++			s.feeding && !READ_ONCE(chg->stopping));
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++static const struct power_supply_desc chg_desc = {
++	.name = "dby-chg", .type = POWER_SUPPLY_TYPE_USB,
++	.properties = chg_properties, .num_properties = ARRAY_SIZE(chg_properties),
++	.get_property = chg_get,
++	.external_power_changed = chg_external_power_changed,
++};
++static int chg_status_show(struct seq_file *seq, void *unused)
++{
++	struct dby_chg *chg = seq->private;
++	struct dby_chg_snapshot s = chg_snapshot(chg);
++	u64 now = chg_now(chg);
++	int i;
++
++	seq_printf(seq, "evaluated=%u sampled_ms=%llu now_ms=%llu stopping=%u\n",
++		s.evaluated, s.sampled_ms, now, READ_ONCE(chg->stopping));
++	seq_printf(seq, "stopped_seconds_since_present=%llu replug_required_after_watchdog_bite=1\n",
++		div_u64(dby_chg_pause_ms(&s.pause, now), 1000));
++	seq_printf(seq, "reason_mask=%#x feeding=%u full=%u qualifying_samples=%u attempts=%u pets=%u write_errors=%u last_write_error=%d\n",
++		s.reason, s.feeding && !READ_ONCE(chg->stopping), s.state.full, s.state.qualifying,
++		s.attempts, s.pets, s.write_errors, s.write_error);
++	seq_printf(seq, "icl_reg=%02x src=%s contract_mv=%d contract_ma=%d icl_writes=%u icl_management_errors=%u icl_stopped=%u icl_recovery_attempted=%u icl_read_error=%d icl_error=%d supplier_online=%d supplier_error=%d\n",
++		s.icl.reg, chg_source_name(s.icl.source), s.icl.voltage_uv / 1000,
++		s.icl.current_ua / 1000, s.icl.writes, s.icl.errors, s.icl.stopped,
++		s.icl.recovery_attempted, s.icl.read_error, s.icl.error,
++		 s.icl.source_online, s.icl.supplier_error);
++	seq_printf(seq, "allow_reg=%02x allow_writes=%u allow_read_error=%d allow_error=%d\n",
++		s.icl.allow_reg, s.icl.allow_writes, s.icl.allow_read_error, s.icl.allow_error);
++	seq_printf(seq, "ovr_reg=%02x opt_reg=%02x ovr_writes=%u opt_writes=%u ovr_read_error=%d opt_read_error=%d ovr_error=%d opt_error=%d\n",
++		s.icl.ovr_reg, s.icl.opt_reg, s.icl.ovr_writes, s.icl.opt_writes,
++		s.icl.ovr_read_error, s.icl.opt_read_error, s.icl.ovr_error, s.icl.opt_error);
++	dby_chg_prune(&s.control, now);
++	seq_printf(seq, "enable_reg=%02x want_enable=%u toggles_last_hour=%u toggle_budget_remaining=%u last_toggle_ms=%llu manage_stopped_reason=%#x owned_off=%u\n",
++		s.sample.reg[CHG_ENABLE], s.control.want_enable, s.control.count,
++		DBY_CHG_TOGGLE_LIMIT - s.control.count,
++		s.control.last_toggle_ms, s.control.stopped, s.control.owned_off);
++	seq_printf(seq, "identity_error=%d therm_uv=%d temp_decic=%d temp_error=%d voltage_uv=%d voltage_error=%d current_ua=%d current_error=%d capacity=%d capacity_error=%d\n",
++		s.sample.identity_error, s.sample.therm_uv, s.sample.temp_decic, s.sample.temp_error,
++		s.sample.voltage_uv, s.sample.voltage_error, s.sample.current_ua,
++		s.sample.current_error, s.sample.capacity, s.sample.capacity_error);
++	for (i = 0; i < CHG_NREG; i++)
++		seq_printf(seq, "%04x=%02x error=%d\n", sample_regs[i], s.sample.reg[i], s.sample.error[i]);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(chg_status);
++
++/* Mirrors the generic SPMI config used by pmic-spmi for the PM8150B slave. */
++static const struct regmap_config dby_chg_regmap_config = {
++	.reg_bits = 16,
++	.val_bits = 8,
++	.max_register = 0xffff,
++	.fast_io = true,
++};
++
++static int chg_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct power_supply_config config = {};
++	struct dby_chg *chg;
++	unsigned int value = 0;
++	u32 reg;
++	int ret;
++
++	BUILD_BUG_ON((int)CHG_UNKNOWN != (int)POWER_SUPPLY_STATUS_UNKNOWN);
++	BUILD_BUG_ON((int)CHG_CHARGING != (int)POWER_SUPPLY_STATUS_CHARGING);
++	BUILD_BUG_ON((int)CHG_DISCHARGING != (int)POWER_SUPPLY_STATUS_DISCHARGING);
++	BUILD_BUG_ON((int)CHG_NOT_CHARGING != (int)POWER_SUPPLY_STATUS_NOT_CHARGING);
++	BUILD_BUG_ON((int)CHG_STATUS_FULL != (int)POWER_SUPPLY_STATUS_FULL);
++	if (of_property_count_u32_elems(dev->of_node, "reg") != 1 ||
++	    of_property_read_u32(dev->of_node, "reg", &reg) || reg != 0x1000)
++		return -EINVAL;
++	chg = devm_kzalloc(dev, sizeof(*chg), GFP_KERNEL);
++	if (!chg)
++		return -ENOMEM;
++	chg->dev = dev;
++	ret = chg_identity(chg);
++	if (ret)
++		return dev_err_probe(dev, ret, "unsupported PMIC identity\n");
++	chg->map = dev_get_regmap(dev->parent, NULL);
++	if (!chg->map) {
++		/*
++		 * The PMIC parent normally publishes its regmap through
++		 * devm_regmap_init_spmi_ext() in pmic-spmi.  On this kernel it is
++		 * registered (it shows up under debugfs/regmap/0-02) yet the child
++		 * does not see it, so build an equivalent one straight off the same
++		 * SPMI device.  Both maps talk to the same PMIC slave, so the
++		 * register semantics are unchanged.
++		 */
++		dev_warn(dev, "no parent regmap on %s, creating own SPMI regmap\n",
++			 dev->parent ? dev_name(dev->parent) : "(none)");
++		if (dev->parent && dev->parent->bus &&
++		    !strcmp(dev->parent->bus->name, "spmi"))
++			chg->map = devm_regmap_init_spmi_ext(
++				to_spmi_device(dev->parent),
++				&dby_chg_regmap_config);
++	}
++	if (IS_ERR(chg->map))
++		return dev_err_probe(dev, PTR_ERR(chg->map),
++				     "cannot obtain PMIC regmap\n");
++	if (!chg->map)
++		return -EPROBE_DEFER;
++	chg->therm = devm_iio_channel_get(dev, "batt_therm");
++	if (IS_ERR(chg->therm)) {
++		dev_warn(dev, "batt_therm channel lookup returned %ld\n",
++			 PTR_ERR(chg->therm));
++		return dev_err_probe(dev, PTR_ERR(chg->therm),
++				     "no battery ADC channel\n");
++	}
++	mutex_init(&chg->operation_lock);
++	spin_lock_init(&chg->status_lock);
++	INIT_DELAYED_WORK(&chg->work, chg_work);
++	/* IRQs may fire as soon as requested; no work until probe commits. */
++	chg->stopping = true;
++	chg->latest.icl.last_online = -1;
++	chg->latest.icl.read_error = -ENODATA;
++	chg->latest.icl.allow_read_error = -ENODATA;
++	chg->latest.icl.ovr_read_error = -ENODATA;
++	chg->latest.icl.opt_read_error = -ENODATA;
++	chg->start_ms = div_u64(ktime_get_boottime_ns(), NSEC_PER_MSEC);
++	config.drv_data = chg;
++	config.fwnode = dev_fwnode(dev);
++	chg->psy = devm_power_supply_register(dev, &chg_desc, &config);
++	if (IS_ERR(chg->psy))
++		return PTR_ERR(chg->psy);
++	led_trigger_register_simple("dby-chg-red", &chg->red);
++	led_trigger_register_simple("dby-chg-green", &chg->green);
++	ret = devm_add_action_or_reset(dev, chg_led_unregister, chg);
++	if (ret)
++		return ret;
++	if (!chg->red || !chg->green)
++		return -ENOMEM;
++	ret = chg_request_irqs(pdev, chg);
++	if (ret)
++		return ret;
++	/* Reject unsupported enable states before the float write. */
++	ret = regmap_read(chg->map, DBY_CHG_ENABLE_REG, &value);
++	ret = dby_chg_enable_probe(&chg->latest.control, ret, value);
++	if (ret)
++		return ret;
++	chg->latest.sample.reg[CHG_ENABLE] = value;
++	/* All deferrable/fallible acquisitions precede the one-shot write. */
++	value = 0;
++	ret = regmap_read(chg->map, DBY_CHG_FLOAT_REG, &value);
++	ret = dby_chg_float_action(ret, value);
++	if (ret < 0)
++		return ret;
++	if (ret == 1) {
++		BUILD_BUG_ON(DBY_CHG_FLOAT_REG != 0x1070 || DBY_CHG_FLOAT_VALUE != 0x50);
++		ret = regmap_write(chg->map, DBY_CHG_FLOAT_REG, DBY_CHG_FLOAT_VALUE);
++		if (ret)
++			return -EIO;
++		ret = regmap_read(chg->map, DBY_CHG_FLOAT_REG, &value);
++		if (ret || value != DBY_CHG_FLOAT_VALUE)
++			return -EIO;
++	}
++	platform_set_drvdata(pdev, chg);
++	chg->debug_dir = debugfs_create_dir("dby-chg", NULL);
++	debugfs_create_file("status", 0444, chg->debug_dir, chg, &chg_status_fops);
++	mutex_lock(&chg->operation_lock);
++	chg->stopping = false;
++	queue_delayed_work(system_freezable_wq, &chg->work, msecs_to_jiffies(DBY_CHG_FIRST_MS));
++	mutex_unlock(&chg->operation_lock);
++	dev_info(dev, "charging manager active; temperature model provisional; replug USB after watchdog bite\n");
++	return 0;
++}
++static void chg_stop(struct platform_device *pdev)
++{
++	struct dby_chg *chg = platform_get_drvdata(pdev);
++	struct dby_chg_snapshot s;
++
++	mutex_lock(&chg->operation_lock);
++	WRITE_ONCE(chg->stopping, true);
++	chg_led_set(chg, 0, 0);
++	mutex_unlock(&chg->operation_lock);
++	cancel_delayed_work_sync(&chg->work);
++	mutex_lock(&chg->operation_lock);
++	s = chg_snapshot(chg);
++	chg_icl_restore(chg, &s);
++	dev_info(chg->dev, "exit ICL/allowance restore: icl_reg=%02x icl_writes=%u icl_stopped=%u icl_error=%d allow_reg=%02x allow_writes=%u allow_error=%d ovr_reg=%02x opt_reg=%02x ovr_writes=%u opt_writes=%u ovr_error=%d opt_error=%d write_errors=%u\n",
++		 s.icl.reg, s.icl.writes, s.icl.stopped, s.icl.error,
++		 s.icl.allow_reg, s.icl.allow_writes, s.icl.allow_error,
++		 s.icl.ovr_reg, s.icl.opt_reg, s.icl.ovr_writes, s.icl.opt_writes,
++		 s.icl.ovr_error, s.icl.opt_error, s.write_errors);
++	s.feeding = false;
++	s.reason |= CHG_STOPPING;
++	dby_chg_pause_update(&s.pause, dby_chg_online(&s.sample), false, chg_now(chg));
++	chg_publish(chg, &s);
++	mutex_unlock(&chg->operation_lock);
++	chg_notify(chg);
++}
++static void chg_remove(struct platform_device *pdev)
++{
++	struct dby_chg *chg = platform_get_drvdata(pdev);
++
++	chg_stop(pdev);
++	mutex_lock(&chg->operation_lock);
++	{
++		struct dby_chg_snapshot s = chg_snapshot(chg);
++
++		if (dby_chg_remove_allowed(&s.control,
++		    s.evaluated && dby_chg_online(&s.sample) == 1, false)) {
++			int ret;
++
++			s.control.remove_attempted = 1;
++			ret = chg_toggle(chg, &s, CHG_ON, true);
++			dev_info(chg->dev, "remove restore attempted once (runtime budget exception), result=%d\n", ret);
++			chg_publish(chg, &s);
++		} else {
++			dev_info(chg->dev, "remove: no restore; want_enable=%u owned_off=%u stopped=%#x; enable unchanged\n",
++				s.control.want_enable, s.control.owned_off, s.control.stopped);
++		}
++	}
++	mutex_unlock(&chg->operation_lock);
++	debugfs_remove_recursive(chg->debug_dir);
++}
++static const struct of_device_id chg_match[] = {
++	{ .compatible = "dby,pm8150b-charger" }, { }
++};
++MODULE_DEVICE_TABLE(of, chg_match);
++static struct platform_driver chg_driver = {
++	.probe = chg_probe, .remove = chg_remove, .shutdown = chg_stop,
++	.driver = { .name = "dby-chg", .of_match_table = chg_match },
++};
++module_platform_driver(chg_driver);
++MODULE_DESCRIPTION("DBY-W09 guarded PM8150B charging manager");
++MODULE_AUTHOR("DBY-W09 contributors");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/power/supply/dby-fg-core.h b/drivers/power/supply/dby-fg-core.h
+new file mode 100644
+index 0000000..2a84a7a
+--- /dev/null
++++ b/drivers/power/supply/dby-fg-core.h
+@@ -0,0 +1,97 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef DBY_FG_CORE_H
++#define DBY_FG_CORE_H
++
++#ifdef DBY_FG_HOST_TEST
++#include <errno.h>
++#include <stdint.h>
++typedef uint8_t u8;
++typedef int64_t s64;
++#else
++#include <linux/errno.h>
++#include <linux/types.h>
++#endif
++
++/* Only these byte ranges may reach the parent's uncached regmap. */
++static inline int dby_fg_range(unsigned int reg, unsigned int count)
++{
++	switch (reg) {
++	case 0x4010:
++	case 0x4046:
++		return count == 1;
++	case 0x4009:
++	case 0x41a0:
++	case 0x41a2:
++	case 0x41a6:
++	case 0x41a8:
++		return count == 2;
++	default:
++		return 0;
++	}
++}
++
++static inline int dby_fg_revision(unsigned int type, unsigned int subtype,
++				  unsigned int major, unsigned int minor,
++				  unsigned int rev2)
++{
++	return type == 0x51 && subtype == 0x20 && (major == 1 || major == 2) &&
++	       minor == 0 && rev2 == 0;
++}
++
++static inline int dby_fg_soc(u8 a, u8 b, int *value)
++{
++	if (a != b)
++		return -EAGAIN;
++	if (a == 0 || a == 255)
++		*value = a ? 100 : 0;
++	else
++		*value = ((a - 1) * 98 + 126) / 253 + 1;
++	return 0;
++}
++
++static inline int dby_fg_vi(const u8 *a, const u8 *b, int is_current, int *value)
++{
++	int raw = a[0] | (a[1] << 8);
++
++	if (a[0] != b[0] || a[1] != b[1])
++		return -EAGAIN;
++	if (is_current && (raw & 0x8000))
++		raw -= 0x10000;
++	/* FG is discharge-positive; invert in s64 before narrowing, never -int. */
++	*value = (s64)raw * (is_current ? -488281 : 122070) / 1000;
++	return 0;
++}
++
++typedef int (*dby_fg_reader)(void *context, unsigned int reg, u8 *buf,
++			     unsigned int count);
++
++/* item: 0 capacity, 1 voltage, 2 current. No retries or sample caching. */
++static inline int dby_fg_sample(dby_fg_reader read, void *context,
++				int item, int *value)
++{
++	u8 ready, enabled, a[2], b[2];
++	unsigned int reg;
++	int ret;
++
++	if (item < 0 || item > 2)
++		return -EINVAL;
++	ret = read(context, 0x4010, &ready, 1);
++	if (ret)
++		return ret;
++	ret = read(context, 0x4046, &enabled, 1);
++	if (ret)
++		return ret;
++	if (!(ready & 2) || !(enabled & 128))
++		return -ENODATA;
++	reg = item == 0 ? 0x4009 : item == 1 ? 0x41a0 : 0x41a2;
++	ret = read(context, reg, a, 2);
++	if (ret)
++		return ret;
++	if (!item)
++		return dby_fg_soc(a[0], a[1], value);
++	ret = read(context, reg + 6, b, 2);
++	if (ret)
++		return ret;
++	return dby_fg_vi(a, b, item == 2, value);
++}
++#endif
+diff --git a/drivers/power/supply/dby-fg-readonly.c b/drivers/power/supply/dby-fg-readonly.c
+new file mode 100644
+index 0000000..8f37e81
+--- /dev/null
++++ b/drivers/power/supply/dby-fg-readonly.c
+@@ -0,0 +1,158 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* DBY-W09: passive PM8150B FG gen4 samples; never initialize the gauge. */
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/power_supply.h>
++#include <linux/regmap.h>
++#include <soc/qcom/qcom-spmi-pmic.h>
++
++#include "dby-fg-core.h"
++
++struct dby_fg {
++	struct regmap *map;
++	struct power_supply *psy;
++};
++
++static int dby_fg_read(void *context, unsigned int reg, u8 *buf,
++		       unsigned int count)
++{
++	struct regmap *map = context;
++	unsigned int value;
++	int ret;
++
++	if (!dby_fg_range(reg, count))
++		return -EINVAL;
++	if (count == 1) {
++		ret = regmap_read(map, reg, &value);
++		if (!ret)
++			*buf = value;
++		return ret;
++	}
++	return regmap_bulk_read(map, reg, buf, count);
++}
++
++static enum power_supply_property dby_fg_properties[] = {
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_STATUS,
++};
++
++static int dby_fg_get(struct power_supply *psy, enum power_supply_property prop,
++		      union power_supply_propval *val)
++{
++	struct dby_fg *fg = power_supply_get_drvdata(psy);
++	int item;
++	struct power_supply *charger;
++
++	switch (prop) {
++	case POWER_SUPPLY_PROP_STATUS:
++		val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
++		charger = power_supply_get_by_name("dby-chg");
++		if (charger) {
++			if (power_supply_get_property(charger, prop, val))
++				val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
++			power_supply_put(charger);
++		}
++		return 0;
++	case POWER_SUPPLY_PROP_CAPACITY:
++		item = 0;
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		item = 1;
++		break;
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		item = 2;
++		break;
++	default:
++		return -EINVAL;
++	}
++	return dby_fg_sample(dby_fg_read, fg->map,
++			     item, &val->intval);
++}
++
++static const struct power_supply_desc dby_fg_desc = {
++	.name = "dby-fg",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = dby_fg_properties,
++	.num_properties = ARRAY_SIZE(dby_fg_properties),
++	.get_property = dby_fg_get,
++};
++
++static irqreturn_t dby_fg_msoc_delta(int irq, void *data)
++{
++	struct dby_fg *fg = data;
++
++	power_supply_changed(fg->psy);
++	return IRQ_HANDLED;
++}
++
++static int dby_fg_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	const struct qcom_spmi_pmic *pmic;
++	struct power_supply_config config = {};
++	struct dby_fg *fg;
++	u32 windows[2];
++	int irq, ret;
++
++	if (of_property_count_u32_elems(dev->of_node, "reg") != 2)
++		return -EINVAL;
++	ret = of_property_read_u32_array(dev->of_node, "reg", windows, 2);
++	if (ret)
++		return ret;
++	if (windows[0] != 0x4000 || windows[1] != 0x4100)
++		return -EINVAL;
++	/* Parent has already read identity; this accessor performs no bus I/O. */
++	pmic = qcom_pmic_get(dev);
++	if (IS_ERR(pmic))
++		return dev_err_probe(dev, PTR_ERR(pmic), "dby-fg: no identity\n");
++	if (!dby_fg_revision(pmic->type, pmic->subtype, pmic->major,
++			     pmic->minor, pmic->rev2))
++		return dev_err_probe(dev, -ENODEV, "dby-fg: unsupported revision\n");
++	fg = devm_kzalloc(dev, sizeof(*fg), GFP_KERNEL);
++	if (!fg)
++		return -ENOMEM;
++	fg->map = dev_get_regmap(dev->parent, NULL);
++	if (!fg->map)
++		return -EPROBE_DEFER;
++	irq = platform_get_irq_byname_optional(pdev, "msoc-delta");
++	if (irq == -EPROBE_DEFER)
++		return irq;
++	config.drv_data = fg;
++	config.fwnode = dev_fwnode(dev);
++	fg->psy = devm_power_supply_register(dev, &dby_fg_desc, &config);
++	if (IS_ERR(fg->psy))
++		return dev_err_probe(dev, PTR_ERR(fg->psy), "dby-fg: register failed\n");
++	if (irq < 0) {
++		dev_info(dev, "dby-fg: msoc-delta IRQ unavailable; using existing notifications\n");
++	} else {
++		ret = devm_request_threaded_irq(dev, irq, NULL, dby_fg_msoc_delta,
++					IRQF_ONESHOT, "msoc-delta", fg);
++		if (ret)
++			return dev_err_probe(dev, ret, "dby-fg: cannot request msoc-delta IRQ\n");
++	}
++	dev_info(dev, "dby-fg: passive read-only gauge registered\n");
++	return 0;
++}
++
++static const struct of_device_id dby_fg_match[] = {
++	{ .compatible = "dby,pm8150b-fg-readonly" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, dby_fg_match);
++
++static struct platform_driver dby_fg_driver = {
++	.probe = dby_fg_probe,
++	.driver = {
++		.name = "dby-fg-readonly",
++		.of_match_table = dby_fg_match,
++	},
++};
++module_platform_driver(dby_fg_driver);
++
++MODULE_DESCRIPTION("DBY-W09 PM8150B passive read-only battery gauge");
++MODULE_AUTHOR("DBY-W09-linux contributors");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/power/supply/mt5727.c b/drivers/power/supply/mt5727.c
+new file mode 100644
+index 0000000..ef02f7a
+--- /dev/null
++++ b/drivers/power/supply/mt5727.c
+@@ -0,0 +1,1360 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT5727 wireless power transmitter.
++ *
++ * The Huawei MatePad 11 (DBY-W09) carries an MT5727 used as a small
++ * wireless power transmitter.  A single power stage feeds two coils
++ * through an analog switch: one coil charges the magnetic keyboard, the
++ * other one the M-Pencil.  The accessories talk Bluetooth for data, so
++ * this driver only has to keep the receiver side powered.
++ *
++ * The chip runs the Qi transmitter state machine in its own firmware.
++ * The driver configures the power limits, ping parameters and FOD
++ * thresholds, starts and stops the transmitter, and answers the Huawei
++ * proprietary FSK messages the receiver needs for the handshake.
++ *
++ * Register layout and programming sequence are taken from Huawei's
++ * GPL-2.0 mt5727 driver
++ * (drivers/hwpower/cc_hardware_ic/wireless_charge_ic/mt5727).
++ */
++
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/interrupt.h>
++#include <linux/jiffies.h>
++#include <linux/kobject.h>
++#include <linux/limits.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/slab.h>
++#include <linux/sysfs.h>
++#include <linux/workqueue.h>
++
++#define MT5727_HW_CHIP_ID		0x5728
++#define MT5727_CHIP_ID			0x5727
++
++/* 芯片信息区：0x0000..0x000d */
++#define MT5727_REG_CHIP_INFO		0x0000
++#define MT5727_CHIP_INFO_LEN		14
++
++#define MT5727_REG_OP_MODE		0x0005
++#define MT5727_OP_MODE_TX		BIT(2)
++#define MT5727_REG_HW_CHIP_ID		0x5a50
++
++/* TX 命令寄存器，32 位，每一位对应一条命令 */
++#define MT5727_REG_TX_CMD		0x0008
++#define MT5727_CMD_OVP			BIT(7)
++#define MT5727_CMD_OCP			BIT(8)
++#define MT5727_CMD_RST_SYS		BIT(4)
++#define MT5727_CMD_SEND_MSG		BIT(6)
++#define MT5727_CMD_START_TX		BIT(12)
++#define MT5727_CMD_STOP_TX		BIT(13)
++
++#define MT5727_REG_TX_IRQ_EN		0x0010
++#define MT5727_REG_TX_IRQ		0x0014
++#define MT5727_REG_TX_IRQ_CLR		0x0018
++#define MT5727_REG_TX_IRQ_CLR_CTRL	0x0070
++
++/* 中断状态位 */
++#define MT5727_IRQ_SS_PKT		BIT(0)
++#define MT5727_IRQ_ID_PKT		BIT(1)
++#define MT5727_IRQ_CFG_PKT		BIT(2)
++#define MT5727_IRQ_DETECT_RX		BIT(3)
++#define MT5727_IRQ_OCP			BIT(4)
++#define MT5727_IRQ_FOD			BIT(5)
++#define MT5727_IRQ_REMOVE_POWER		BIT(6)
++#define MT5727_IRQ_POWER_TRANS		BIT(8)
++#define MT5727_IRQ_OVP			BIT(10)
++#define MT5727_IRQ_PP_PKT		BIT(11)
++#define MT5727_IRQ_EPT_PKT		BIT(15)
++#define MT5727_IRQ_CEP_TIMEOUT		BIT(18)
++#define MT5727_IRQ_PING_OCP		BIT(22)
++#define MT5727_IRQ_PING_OVP		BIT(23)
++
++/* 接收端 ASK 报文与发往接收端的 FSK 报文 */
++#define MT5727_REG_RX_PKT		0x0020
++#define MT5727_RX_PKT_LEN		6
++#define MT5727_REG_TX_MSG_HDR		0x0036
++#define MT5727_REG_TX_MSG_CMD		0x0037
++#define MT5727_REG_TX_MSG_DATA		0x0038
++
++/* 发射参数 */
++#define MT5727_REG_TX_MAX_FOP		0x004c
++#define MT5727_REG_TX_MIN_FOP		0x004e
++#define MT5727_REG_TX_PING_FREQ		0x0050
++#define MT5727_REG_TX_PING_OCP		0x0052
++#define MT5727_REG_TX_OCP		0x0054
++#define MT5727_REG_TX_OVP		0x0058
++#define MT5727_REG_TX_PLOSS_CNT		0x006c
++#define MT5727_REG_TX_OP_FREQ		0x006e
++#define MT5727_REG_TX_VRECT		0x008a
++#define MT5727_REG_TX_IIN		0x008e
++#define MT5727_REG_TX_VIN		0x0090
++#define MT5727_REG_TX_PLOSS_TH0		0x0094
++#define MT5727_REG_TX_PING_INTERVAL	0x00a6
++#define MT5727_REG_TX_FSK_DEPTH		0x00a9
++#define MT5727_REG_TX_EPT_SRC		0x00b0
++
++/* 发射配置默认值，与厂商设备树一致 */
++#define MT5727_TX_OCP_MA		2000
++#define MT5727_TX_OVP_MV		20000
++#define MT5727_TX_PING_OCP_MA		900
++#define MT5727_TX_FOD_TH		2700
++#define MT5727_TX_FOD_CNT		3
++#define MT5727_TX_PING_FREQ_KHZ		130
++#define MT5727_TX_PING_INTERVAL_MS	120
++#define MT5727_TX_MIN_FOP_KHZ		120
++#define MT5727_TX_MAX_FOP_KHZ		145
++#define MT5727_TX_FSK_DEPTH_VAL		130
++#define MT5727_TX_IRQ_EN_VAL		0x00ceefff
++
++/* AC 工作频率与周期计数值的换算，周期单位 4 Hz */
++#define MT5727_OSCF2P(f)		(80000 / (f) - 2)
++#define MT5727_OSCP2F(p)		(80000 / (p) + 2)
++
++/* EPT 来源位 */
++#define MT5727_EPT_CEP_TIMEOUT		BIT(8)
++#define MT5727_EPT_LVP			BIT(12)
++#define MT5727_EPT_OTP			BIT(14)
++#define MT5727_EPT_LCP			BIT(15)
++#define MT5727_EPT_CFG			BIT(16)
++#define MT5727_EPT_PING_OVP		BIT(17)
++
++/* 华为私有 Qi 报文 */
++#define MT5727_ASK_HDR_1BYTE		0x18
++#define MT5727_ASK_HDR_2BYTE		0x28
++#define MT5727_ASK_HDR_3BYTE		0x38
++#define MT5727_ASK_HDR_5BYTE		0x58
++#define MT5727_CMD_ACK			0xff
++#define MT5727_CMD_ACK_HEADER		0x1e
++#define MT5727_CMD_GET_TX_VERSION	0x05
++#define MT5727_CMD_SET_TX_VIN		0x0a
++#define MT5727_CMD_RX_EVT		0x1a
++#define MT5727_CMD_GET_TX_ID		0x3b
++#define MT5727_CMD_GET_TX_CAP		0x41
++#define MT5727_CMD_CHRG_STATE		0x43
++#define MT5727_CMD_RX_PMAX		0x55
++#define MT5727_CMD_BT_MAC1		0x52
++#define MT5727_CMD_BT_MAC2		0x53
++#define MT5727_CMD_BT_MODEL		0x54
++#define MT5727_HANDSHAKE_ID		0x8866
++#define MT5727_CHRG_STATE_DONE		BIT(1)
++
++#define MT5727_I2C_RETRIES		3
++#define MT5727_MONITOR_MS		2000
++#define MT5727_PING_TIMEOUT_MS		30000
++#define MT5727_PING_RETRY_MS		7000
++#define MT5727_RESET_WAIT_MS		150
++
++enum mt5727_coil {
++	MT5727_COIL_PEN,
++	MT5727_COIL_KEYBOARD,
++};
++
++struct mt5727 {
++	struct i2c_client *client;
++	struct mutex lock;		/* 保护全部寄存器访问与状态 */
++	struct gpio_desc *gpio_enable;
++	struct gpio_desc *gpio_boost;
++	struct gpio_desc *gpio_pen_en;
++	struct gpio_desc *gpio_kb_en;
++	struct gpio_desc *gpio_hall_kb;
++	struct gpio_desc *gpio_hall_pen;
++	struct gpio_desc *gpio_int;
++	int irq;
++	int hall_kb_irq;
++	int hall_pen_irq;
++	bool irq_enabled;
++
++	struct work_struct irq_work;
++	struct delayed_work hall_work;
++	struct delayed_work monitor_work;
++
++	bool powered;
++	bool tx_on;
++	bool auto_enabled;
++	bool handshake_done;
++	bool rx_present;
++	bool vin_reported;
++
++	enum mt5727_coil coil;
++	unsigned long start_jiffies;
++	bool retried;
++	int mode_errors;
++
++	u16 chip_id;
++	u16 hw_id;
++	u16 fw_major;
++	u16 fw_minor;
++	u16 vin;
++	u16 iin;
++	u16 vrect;
++	u16 fop_period;
++	u8 mode;
++	u32 ept;
++
++	u16 ping_freq_khz;
++	u16 ping_interval_ms;
++	u16 ping_ocp_ma;
++	u16 min_fop_khz;
++	u16 max_fop_khz;
++	u16 fod_th;
++	u16 fod_cnt;
++};
++
++static int mt5727_read_block(struct mt5727 *mt, u16 reg, u8 *buf, u16 len)
++{
++	struct i2c_client *client = mt->client;
++	u8 addr[2] = { reg >> 8, reg & 0xff };
++	struct i2c_msg msgs[2] = {
++		{
++			.addr = client->addr,
++			.flags = 0,
++			.len = sizeof(addr),
++			.buf = addr,
++		}, {
++			.addr = client->addr,
++			.flags = I2C_M_RD,
++			.len = len,
++			.buf = buf,
++		},
++	};
++	int ret;
++	int i;
++
++	for (i = 0; i < MT5727_I2C_RETRIES; i++) {
++		ret = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
++		if (ret == ARRAY_SIZE(msgs))
++			return 0;
++		usleep_range(10000, 12000);
++	}
++
++	return ret < 0 ? ret : -EIO;
++}
++
++static int mt5727_write_block(struct mt5727 *mt, u16 reg,
++			      const u8 *data, u16 len)
++{
++	struct i2c_client *client = mt->client;
++	u8 buf[2 + 128];
++	int ret;
++	int i;
++
++	if (len > 128)
++		return -EINVAL;
++
++	buf[0] = reg >> 8;
++	buf[1] = reg & 0xff;
++	memcpy(&buf[2], data, len);
++
++	for (i = 0; i < MT5727_I2C_RETRIES; i++) {
++		ret = i2c_master_send(client, buf, len + 2);
++		if (ret == len + 2)
++			return 0;
++		usleep_range(10000, 12000);
++	}
++
++	return ret < 0 ? ret : -EIO;
++}
++
++static int mt5727_write_byte(struct mt5727 *mt, u16 reg, u8 val)
++{
++	return mt5727_write_block(mt, reg, &val, 1);
++}
++
++static int mt5727_read_word(struct mt5727 *mt, u16 reg, u16 *val)
++{
++	u8 buf[2];
++	int ret;
++
++	ret = mt5727_read_block(mt, reg, buf, sizeof(buf));
++	if (ret)
++		return ret;
++
++	*val = buf[0] | (buf[1] << 8);
++	return 0;
++}
++
++static int mt5727_write_word(struct mt5727 *mt, u16 reg, u16 val)
++{
++	u8 buf[2] = { val & 0xff, val >> 8 };
++
++	return mt5727_write_block(mt, reg, buf, sizeof(buf));
++}
++
++static int mt5727_read_dword(struct mt5727 *mt, u16 reg, u32 *val)
++{
++	u8 buf[4];
++	int ret;
++
++	ret = mt5727_read_block(mt, reg, buf, sizeof(buf));
++	if (ret)
++		return ret;
++
++	*val = buf[0] | (buf[1] << 8) | (buf[2] << 16) |
++	       ((u32)buf[3] << 24);
++	return 0;
++}
++
++static int mt5727_write_dword(struct mt5727 *mt, u16 reg, u32 val)
++{
++	u8 buf[4] = { val & 0xff, val >> 8, val >> 16, val >> 24 };
++
++	return mt5727_write_block(mt, reg, buf, sizeof(buf));
++}
++
++static int mt5727_write_dword_mask(struct mt5727 *mt, u16 reg, u32 mask,
++				   u32 shift, u32 val)
++{
++	u32 old;
++	int ret;
++
++	ret = mt5727_read_dword(mt, reg, &old);
++	if (ret)
++		return ret;
++
++	old &= ~mask;
++	old |= (val << shift) & mask;
++
++	return mt5727_write_dword(mt, reg, old);
++}
++
++static int mt5727_power_on(struct mt5727 *mt)
++{
++	if (mt->powered)
++		return 0;
++
++	/* 芯片由 5 V 升压供电，使能脚只负责发射功率级 */
++	gpiod_set_value_cansleep(mt->gpio_boost, 1);
++	usleep_range(20000, 22000);
++	gpiod_set_value_cansleep(mt->gpio_enable, 1);
++	usleep_range(20000, 22000);
++
++	mt->powered = true;
++	return 0;
++}
++
++static void mt5727_power_off(struct mt5727 *mt)
++{
++	if (!mt->powered)
++		return;
++
++	gpiod_set_value_cansleep(mt->gpio_enable, 0);
++	usleep_range(5000, 6000);
++	gpiod_set_value_cansleep(mt->gpio_boost, 0);
++	mt->powered = false;
++}
++
++static void mt5727_select_coil(struct mt5727 *mt, enum mt5727_coil coil)
++{
++	if (coil == MT5727_COIL_PEN) {
++		gpiod_set_value_cansleep(mt->gpio_kb_en, 0);
++		gpiod_set_value_cansleep(mt->gpio_pen_en, 1);
++	} else {
++		gpiod_set_value_cansleep(mt->gpio_pen_en, 0);
++		gpiod_set_value_cansleep(mt->gpio_kb_en, 1);
++	}
++	usleep_range(1000, 2000);
++	mt->coil = coil;
++}
++
++static int mt5727_chip_reset(struct mt5727 *mt)
++{
++	int ret;
++
++	ret = mt5727_write_dword_mask(mt, MT5727_REG_TX_CMD,
++				      MT5727_CMD_RST_SYS, 4, 1);
++	if (ret)
++		return ret;
++
++	msleep(MT5727_RESET_WAIT_MS);
++	return 0;
++}
++
++static int mt5727_chip_info(struct mt5727 *mt)
++{
++	u8 info[MT5727_CHIP_INFO_LEN];
++	int ret;
++
++	ret = mt5727_read_block(mt, MT5727_REG_CHIP_INFO, info, sizeof(info));
++	if (ret)
++		return ret;
++
++	mt->chip_id = info[0] | (info[1] << 8);
++	mt->fw_minor = info[4] | (info[5] << 8);
++	mt->fw_major = info[6] | (info[7] << 8);
++	return 0;
++}
++
++static int mt5727_chip_init(struct mt5727 *mt)
++{
++	int ret;
++
++	ret = mt5727_write_word(mt, MT5727_REG_TX_OVP, MT5727_TX_OVP_MV);
++	if (ret)
++		return ret;
++	ret = mt5727_write_dword_mask(mt, MT5727_REG_TX_CMD,
++				      MT5727_CMD_OVP, 7, 1);
++	if (ret)
++		return ret;
++	ret = mt5727_write_word(mt, MT5727_REG_TX_OCP, MT5727_TX_OCP_MA);
++	if (ret)
++		return ret;
++	ret = mt5727_write_word(mt, MT5727_REG_TX_PING_OCP,
++				mt->ping_ocp_ma);
++	if (ret)
++		return ret;
++	ret = mt5727_write_dword_mask(mt, MT5727_REG_TX_CMD,
++				      MT5727_CMD_OCP, 8, 1);
++	if (ret)
++		return ret;
++	ret = mt5727_write_word(mt, MT5727_REG_TX_PLOSS_TH0, mt->fod_th);
++	if (ret)
++		return ret;
++	ret = mt5727_write_word(mt, MT5727_REG_TX_PLOSS_CNT, mt->fod_cnt);
++	if (ret)
++		return ret;
++	ret = mt5727_write_word(mt, MT5727_REG_TX_PING_FREQ,
++				MT5727_OSCF2P(mt->ping_freq_khz));
++	if (ret)
++		return ret;
++	ret = mt5727_write_word(mt, MT5727_REG_TX_MIN_FOP,
++				MT5727_OSCF2P(mt->min_fop_khz));
++	if (ret)
++		return ret;
++	ret = mt5727_write_word(mt, MT5727_REG_TX_MAX_FOP,
++				MT5727_OSCF2P(mt->max_fop_khz));
++	if (ret)
++		return ret;
++	ret = mt5727_write_word(mt, MT5727_REG_TX_PING_INTERVAL,
++				mt->ping_interval_ms);
++	if (ret)
++		return ret;
++	ret = mt5727_write_dword(mt, MT5727_REG_TX_IRQ_EN,
++				 MT5727_TX_IRQ_EN_VAL);
++	if (ret)
++		dev_err(&mt->client->dev, "chip init failed: %d\n", ret);
++
++	return ret;
++}
++
++static int mt5727_set_tx_mode(struct mt5727 *mt, bool enable)
++{
++	int ret;
++
++	if (enable) {
++		ret = mt5727_write_dword_mask(mt, MT5727_REG_TX_CMD,
++					      MT5727_CMD_START_TX, 12, 1);
++		if (ret)
++			return ret;
++		return mt5727_write_word(mt, MT5727_REG_TX_FSK_DEPTH,
++					 MT5727_TX_FSK_DEPTH_VAL);
++	}
++
++	return mt5727_write_dword_mask(mt, MT5727_REG_TX_CMD,
++				       MT5727_CMD_STOP_TX, 13, 1);
++}
++
++static int mt5727_clear_interrupt(struct mt5727 *mt, u32 intr)
++{
++	int ret;
++
++	ret = mt5727_write_dword(mt, MT5727_REG_TX_IRQ_CLR, intr);
++	if (ret)
++		return ret;
++
++	return mt5727_write_byte(mt, MT5727_REG_TX_IRQ_CLR_CTRL, 1);
++}
++
++static int mt5727_send_fsk(struct mt5727 *mt, u8 cmd,
++			   const u8 *data, int len)
++{
++	u8 header;
++	int ret;
++
++	if (len > 4)
++		return -EINVAL;
++
++	/* 报文头高 4 位是命令与数据的字节数，低 4 位固定 0xf */
++	header = (cmd == MT5727_CMD_ACK) ? MT5727_CMD_ACK_HEADER :
++		 (0x0f | ((len + 1) << 4));
++
++	ret = mt5727_write_byte(mt, MT5727_REG_TX_MSG_HDR, header);
++	if (ret)
++		return ret;
++	ret = mt5727_write_byte(mt, MT5727_REG_TX_MSG_CMD, cmd);
++	if (ret)
++		return ret;
++
++	if (len) {
++		ret = mt5727_write_block(mt, MT5727_REG_TX_MSG_DATA,
++					 data, len);
++		if (ret)
++			return ret;
++	}
++
++	return mt5727_write_dword_mask(mt, MT5727_REG_TX_CMD,
++				       MT5727_CMD_SEND_MSG, 6, 1);
++}
++
++static void mt5727_stop_locked(struct mt5727 *mt);
++
++static void mt5727_handle_ask_packet(struct mt5727 *mt)
++{
++	struct device *dev = &mt->client->dev;
++	u8 pkt[MT5727_RX_PKT_LEN];
++	u8 fw[4];
++	u16 tx_id;
++	int ret;
++
++	ret = mt5727_read_block(mt, MT5727_REG_RX_PKT, pkt, sizeof(pkt));
++	if (ret) {
++		dev_err_ratelimited(dev, "cannot read RX packet\n");
++		return;
++	}
++
++	mt->rx_present = true;
++	dev_dbg(dev, "RX packet %*ph\n", (int)sizeof(pkt), pkt);
++
++	switch (pkt[0]) {
++	case MT5727_ASK_HDR_1BYTE:
++		switch (pkt[1]) {
++		case MT5727_CMD_GET_TX_VERSION:
++			/* 固件版本按 major 低、高字节，minor 低、高字节回传 */
++			fw[0] = mt->fw_major & 0xff;
++			fw[1] = mt->fw_major >> 8;
++			fw[2] = mt->fw_minor & 0xff;
++			fw[3] = mt->fw_minor >> 8;
++			ret = mt5727_send_fsk(mt, pkt[1], fw, sizeof(fw));
++			if (ret)
++				dev_err_ratelimited(dev,
++						    "version reply failed: %d\n",
++						    ret);
++			break;
++		default:
++			goto unhandled;
++		}
++		break;
++
++	case MT5727_ASK_HDR_2BYTE:
++		switch (pkt[1]) {
++		case MT5727_CMD_RX_EVT:
++		case MT5727_CMD_RX_PMAX:
++			ret = mt5727_send_fsk(mt, MT5727_CMD_ACK, NULL, 0);
++			if (ret)
++				dev_err_ratelimited(dev, "ACK failed: %d\n", ret);
++			break;
++		case MT5727_CMD_CHRG_STATE:
++			ret = mt5727_send_fsk(mt, MT5727_CMD_ACK, NULL, 0);
++			if (ret)
++				dev_err_ratelimited(dev, "ACK failed: %d\n", ret);
++			if (pkt[2] & MT5727_CHRG_STATE_DONE) {
++				dev_info(dev, "receiver reports charge complete\n");
++				mt5727_stop_locked(mt);
++			}
++			break;
++		default:
++			goto unhandled;
++		}
++		break;
++
++	case MT5727_ASK_HDR_3BYTE:
++		switch (pkt[1]) {
++		case MT5727_CMD_GET_TX_ID:
++			tx_id = pkt[2] << 8 | pkt[3];
++			if (tx_id != MT5727_HANDSHAKE_ID)
++				break;
++			/* 接收端校验 0x8866 后回传相同的 ID 字节完成握手 */
++			ret = mt5727_send_fsk(mt, pkt[1], &pkt[2], 2);
++			if (ret) {
++				dev_err(dev, "handshake reply failed: %d\n", ret);
++				break;
++			}
++			mt->handshake_done = true;
++			dev_info(dev, "wireless accessory handshake done\n");
++			break;
++		case MT5727_CMD_SET_TX_VIN:
++			ret = mt5727_send_fsk(mt, MT5727_CMD_ACK, NULL, 0);
++			if (ret)
++				dev_err_ratelimited(dev, "ACK failed: %d\n", ret);
++			break;
++		default:
++			goto unhandled;
++		}
++		break;
++
++	case MT5727_ASK_HDR_5BYTE:
++		switch (pkt[1]) {
++		case MT5727_CMD_BT_MAC1:
++		case MT5727_CMD_BT_MAC2:
++		case MT5727_CMD_BT_MODEL:
++			ret = mt5727_send_fsk(mt, MT5727_CMD_ACK, NULL, 0);
++			if (ret)
++				dev_err_ratelimited(dev, "ACK failed: %d\n", ret);
++			break;
++		default:
++			goto unhandled;
++		}
++		break;
++
++	default:
++unhandled:
++		dev_info_ratelimited(dev, "unhandled RX packet %*ph\n",
++				     (int)sizeof(pkt), pkt);
++		break;
++	}
++}
++
++static void mt5727_handle_ept(struct mt5727 *mt)
++{
++	struct device *dev = &mt->client->dev;
++	u32 ept;
++	int ret;
++
++	ret = mt5727_read_dword(mt, MT5727_REG_TX_EPT_SRC, &ept);
++	if (ret) {
++		dev_err_ratelimited(dev, "cannot read EPT source\n");
++		return;
++	}
++
++	mt->ept = ept;
++	(void)mt5727_write_dword(mt, MT5727_REG_TX_EPT_SRC, 0);
++
++	if (ept & MT5727_EPT_CEP_TIMEOUT)
++		mt->rx_present = false;
++
++	if (ept & (MT5727_EPT_LVP | MT5727_EPT_OTP | MT5727_EPT_LCP |
++		   MT5727_EPT_PING_OVP)) {
++		dev_warn(dev, "transmitter fault 0x%08x, stop\n", ept);
++		mt5727_stop_locked(mt);
++	}
++}
++
++static void mt5727_handle_irq(struct mt5727 *mt, u32 intr)
++{
++	struct device *dev = &mt->client->dev;
++
++	(void)mt5727_clear_interrupt(mt, intr);
++
++	if (intr & (MT5727_IRQ_SS_PKT | MT5727_IRQ_ID_PKT |
++		    MT5727_IRQ_CFG_PKT | MT5727_IRQ_PP_PKT))
++		mt5727_handle_ask_packet(mt);
++
++	if (intr & (MT5727_IRQ_DETECT_RX | MT5727_IRQ_POWER_TRANS))
++		mt->rx_present = true;
++
++	if (intr & MT5727_IRQ_EPT_PKT)
++		mt5727_handle_ept(mt);
++
++	if (intr & MT5727_IRQ_REMOVE_POWER)
++		mt->rx_present = false;
++
++	if (intr & MT5727_IRQ_CEP_TIMEOUT) {
++		mt->rx_present = false;
++		dev_info(dev, "receiver stopped responding\n");
++	}
++
++	if (intr & (MT5727_IRQ_OCP | MT5727_IRQ_OVP)) {
++		dev_warn(dev, "transmitter fault, status 0x%08x\n", intr);
++		mt5727_stop_locked(mt);
++	}
++
++	if (intr & MT5727_IRQ_FOD)
++		dev_warn_ratelimited(dev, "foreign object detected\n");
++
++	if (intr & (MT5727_IRQ_PING_OCP | MT5727_IRQ_PING_OVP))
++		dev_warn_ratelimited(dev, "ping fault, status 0x%08x\n", intr);
++}
++
++static void mt5727_irq_work(struct work_struct *work)
++{
++	struct mt5727 *mt = container_of(work, struct mt5727, irq_work);
++	u32 intr;
++	int ret;
++
++	mutex_lock(&mt->lock);
++
++	if (!mt->tx_on)
++		goto out;
++
++	ret = mt5727_read_dword(mt, MT5727_REG_TX_IRQ, &intr);
++	if (!ret)
++		mt5727_handle_irq(mt, intr);
++
++	/* 处理期间可能又有事件，中断脚仍为低时把状态再取一次。
++	 * int 脚在设备树中为低有效，需要读取物理电平判断是否仍处于拉低状态。
++	 */
++	if (mt->tx_on && !gpiod_get_raw_value_cansleep(mt->gpio_int)) {
++		ret = mt5727_read_dword(mt, MT5727_REG_TX_IRQ, &intr);
++		if (!ret && intr)
++			mt5727_handle_irq(mt, intr);
++		else
++			(void)mt5727_clear_interrupt(mt, 0xffffffff);
++	}
++
++out:
++	if (mt->tx_on && !mt->irq_enabled) {
++		enable_irq(mt->irq);
++		mt->irq_enabled = true;
++	}
++	mutex_unlock(&mt->lock);
++}
++
++static irqreturn_t mt5727_interrupt(int irq, void *data)
++{
++	struct mt5727 *mt = data;
++
++	if (mt->irq_enabled) {
++		disable_irq_nosync(irq);
++		mt->irq_enabled = false;
++		schedule_work(&mt->irq_work);
++	}
++
++	return IRQ_HANDLED;
++}
++
++static int mt5727_start_locked(struct mt5727 *mt, enum mt5727_coil coil)
++{
++	struct device *dev = &mt->client->dev;
++	int ret;
++
++	if (mt->tx_on)
++		mt5727_stop_locked(mt);
++
++	mt5727_select_coil(mt, coil);
++
++	ret = mt5727_power_on(mt);
++	if (ret)
++		return ret;
++
++	ret = mt5727_chip_init(mt);
++	if (ret)
++		goto err_power;
++
++	ret = mt5727_set_tx_mode(mt, true);
++	if (ret)
++		goto err_power;
++
++	mt->tx_on = true;
++	mt->rx_present = false;
++	mt->handshake_done = false;
++	mt->vin_reported = false;
++	mt->retried = false;
++	mt->mode_errors = 0;
++	mt->start_jiffies = jiffies;
++
++	if (!mt->irq_enabled) {
++		enable_irq(mt->irq);
++		mt->irq_enabled = true;
++	}
++	mod_delayed_work(system_dfl_wq, &mt->monitor_work,
++			 msecs_to_jiffies(1000));
++
++	dev_info(dev, "transmitter started on %s coil\n",
++		 coil == MT5727_COIL_PEN ? "pen" : "keyboard");
++	return 0;
++
++err_power:
++	mt5727_power_off(mt);
++	return ret;
++}
++
++static void mt5727_stop_locked(struct mt5727 *mt)
++{
++	if (mt->irq_enabled) {
++		disable_irq_nosync(mt->irq);
++		mt->irq_enabled = false;
++	}
++
++	if (mt->tx_on) {
++		(void)mt5727_set_tx_mode(mt, false);
++		mt->tx_on = false;
++		mt->rx_present = false;
++		mt->handshake_done = false;
++		dev_info(&mt->client->dev, "transmitter stopped\n");
++	}
++
++	mt5727_power_off(mt);
++}
++
++static void mt5727_monitor_work(struct work_struct *work)
++{
++	struct mt5727 *mt = container_of(work, struct mt5727,
++					 monitor_work.work);
++	struct device *dev = &mt->client->dev;
++	unsigned long timeout;
++	u32 intr;
++	u16 mode;
++	int ret;
++
++	mutex_lock(&mt->lock);
++
++	if (!mt->tx_on)
++		goto out;
++
++	ret = mt5727_read_word(mt, MT5727_REG_OP_MODE, &mode);
++	if (!ret) {
++		mt->mode = mode;
++		if (!(mode & MT5727_OP_MODE_TX)) {
++			if (++mt->mode_errors >= 3) {
++				dev_warn(dev, "chip left TX mode, reinitializing\n");
++				if (!mt5727_chip_init(mt))
++					(void)mt5727_set_tx_mode(mt, true);
++				mt->mode_errors = 0;
++			}
++		} else {
++			mt->mode_errors = 0;
++		}
++	}
++
++	/* 中断处理是主要路径，这里补取一次遗留事件 */
++	ret = mt5727_read_dword(mt, MT5727_REG_TX_IRQ, &intr);
++	if (!ret && intr)
++		mt5727_handle_irq(mt, intr);
++
++	if (!mt->tx_on)
++		goto out;
++
++	(void)mt5727_read_word(mt, MT5727_REG_TX_IIN, &mt->iin);
++	(void)mt5727_read_word(mt, MT5727_REG_TX_VIN, &mt->vin);
++	(void)mt5727_read_word(mt, MT5727_REG_TX_VRECT, &mt->vrect);
++	(void)mt5727_read_word(mt, MT5727_REG_TX_OP_FREQ, &mt->fop_period);
++
++	if (!mt->vin_reported) {
++		dev_info(dev, "transmitter VIN %u mV\n", mt->vin);
++		mt->vin_reported = true;
++	}
++
++	/* 接收端迟迟不响应时，复位重试一次，再失败就关掉发射 */
++	timeout = mt->retried ? MT5727_PING_RETRY_MS : MT5727_PING_TIMEOUT_MS;
++	if (!mt->rx_present &&
++	    time_after(jiffies, mt->start_jiffies + msecs_to_jiffies(timeout))) {
++		if (!mt->retried) {
++			dev_info(dev, "no receiver response, resetting transmitter\n");
++			if (!mt5727_chip_reset(mt) && !mt5727_chip_init(mt))
++				(void)mt5727_set_tx_mode(mt, true);
++			mt->retried = true;
++			mt->start_jiffies = jiffies;
++		} else {
++			dev_warn(dev, "no receiver response, stopping transmitter\n");
++			mt5727_stop_locked(mt);
++		}
++	}
++
++out:
++	if (mt->tx_on)
++		mod_delayed_work(system_dfl_wq, &mt->monitor_work,
++				 msecs_to_jiffies(MT5727_MONITOR_MS));
++	mutex_unlock(&mt->lock);
++}
++
++/*
++ * 附件吸附并启动发射后发出 uevent，由 udev 拉起蓝牙上电服务。键盘与
++ * 手写笔的数据通道都走 Bluetooth，供电开始后这条通道需要就绪。
++ */
++static void mt5727_notify_accessory(struct mt5727 *mt, enum mt5727_coil coil)
++{
++	char *envp[] = {
++		"MT5727_EVENT=accessory_present",
++		coil == MT5727_COIL_KEYBOARD ? "MT5727_COIL=keyboard"
++					     : "MT5727_COIL=pen",
++		NULL,
++	};
++
++	kobject_uevent_env(&mt->client->dev.kobj, KOBJ_CHANGE, envp);
++}
++
++static void mt5727_hall_work(struct work_struct *work)
++{
++	struct mt5727 *mt = container_of(work, struct mt5727, hall_work.work);
++	enum mt5727_coil coil = MT5727_COIL_KEYBOARD;
++	bool notify = false;
++	bool kb;
++	bool pen;
++
++	mutex_lock(&mt->lock);
++
++	if (!mt->auto_enabled)
++		goto out;
++
++	/* GPIO 读取失败返回负值，不能按“在位”处理 */
++	kb = mt->gpio_hall_kb &&
++	     gpiod_get_value_cansleep(mt->gpio_hall_kb) > 0;
++	pen = mt->gpio_hall_pen &&
++	      gpiod_get_value_cansleep(mt->gpio_hall_pen) > 0;
++
++	if (!kb && !pen) {
++		if (mt->tx_on)
++			mt5727_stop_locked(mt);
++		goto out;
++	}
++
++	/* 键盘是主要用途；笔优先会令常驻的笔让键盘永远等不到供电 */
++	coil = kb ? MT5727_COIL_KEYBOARD : MT5727_COIL_PEN;
++
++	if (!mt->tx_on || mt->coil != coil) {
++		int ret;
++
++		dev_info(&mt->client->dev, "%s hall active\n",
++			 kb ? "keyboard" : "pen");
++		ret = mt5727_start_locked(mt, coil);
++		if (ret)
++			dev_err(&mt->client->dev,
++				"cannot start transmitter: %d\n", ret);
++		else
++			notify = true;
++	}
++
++out:
++	mutex_unlock(&mt->lock);
++
++	if (notify)
++		mt5727_notify_accessory(mt, coil);
++}
++
++static ssize_t tx_enable_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct mt5727 *mt = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", mt->tx_on);
++}
++
++static ssize_t tx_enable_store(struct device *dev,
++			       struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct mt5727 *mt = dev_get_drvdata(dev);
++	bool enable;
++	int ret;
++
++	ret = kstrtobool(buf, &enable);
++	if (ret)
++		return ret;
++
++	mutex_lock(&mt->lock);
++	if (enable)
++		ret = mt5727_start_locked(mt, mt->coil);
++	else
++		mt5727_stop_locked(mt);
++	mutex_unlock(&mt->lock);
++
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(tx_enable);
++
++static ssize_t tx_coil_show(struct device *dev,
++			    struct device_attribute *attr, char *buf)
++{
++	struct mt5727 *mt = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%s\n",
++			  mt->coil == MT5727_COIL_PEN ? "pen" : "keyboard");
++}
++
++static ssize_t tx_coil_store(struct device *dev,
++			     struct device_attribute *attr,
++			     const char *buf, size_t count)
++{
++	struct mt5727 *mt = dev_get_drvdata(dev);
++	enum mt5727_coil coil;
++	int ret = 0;
++
++	if (sysfs_streq(buf, "pen"))
++		coil = MT5727_COIL_PEN;
++	else if (sysfs_streq(buf, "keyboard"))
++		coil = MT5727_COIL_KEYBOARD;
++	else
++		return -EINVAL;
++
++	mutex_lock(&mt->lock);
++	if (mt->tx_on && mt->coil != coil) {
++		mt5727_stop_locked(mt);
++		ret = mt5727_start_locked(mt, coil);
++	} else {
++		mt->coil = coil;
++	}
++	mutex_unlock(&mt->lock);
++
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(tx_coil);
++
++static ssize_t tx_auto_show(struct device *dev,
++			    struct device_attribute *attr, char *buf)
++{
++	struct mt5727 *mt = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", mt->auto_enabled);
++}
++
++static ssize_t tx_auto_store(struct device *dev,
++			     struct device_attribute *attr,
++			     const char *buf, size_t count)
++{
++	struct mt5727 *mt = dev_get_drvdata(dev);
++	bool enable;
++	int ret;
++
++	ret = kstrtobool(buf, &enable);
++	if (ret)
++		return ret;
++
++	mutex_lock(&mt->lock);
++	mt->auto_enabled = enable;
++	if (enable)
++		mod_delayed_work(system_dfl_wq, &mt->hall_work,
++				 msecs_to_jiffies(0));
++	mutex_unlock(&mt->lock);
++
++	return count;
++}
++static DEVICE_ATTR_RW(tx_auto);
++
++static ssize_t tx_status_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct mt5727 *mt = dev_get_drvdata(dev);
++	int kb = 0;
++	int pen = 0;
++	int len = 0;
++
++	mutex_lock(&mt->lock);
++	if (mt->gpio_hall_kb)
++		kb = gpiod_get_value_cansleep(mt->gpio_hall_kb);
++	if (mt->gpio_hall_pen)
++		pen = gpiod_get_value_cansleep(mt->gpio_hall_pen);
++	len += sysfs_emit_at(buf, len, "powered: %d\n", mt->powered);
++	len += sysfs_emit_at(buf, len, "tx_on: %d\n", mt->tx_on);
++	len += sysfs_emit_at(buf, len, "hall_keyboard: %d\n", kb > 0);
++	len += sysfs_emit_at(buf, len, "hall_pen: %d\n", pen > 0);
++	len += sysfs_emit_at(buf, len, "coil: %s\n",
++			     mt->coil == MT5727_COIL_PEN ? "pen" : "keyboard");
++	len += sysfs_emit_at(buf, len, "auto: %d\n", mt->auto_enabled);
++	len += sysfs_emit_at(buf, len, "mode: 0x%02x\n", mt->mode);
++	len += sysfs_emit_at(buf, len, "rx_present: %d\n", mt->rx_present);
++	len += sysfs_emit_at(buf, len, "handshake: %d\n", mt->handshake_done);
++	len += sysfs_emit_at(buf, len, "chip_id: 0x%04x\n", mt->chip_id);
++	len += sysfs_emit_at(buf, len, "hw_id: 0x%04x\n", mt->hw_id);
++	len += sysfs_emit_at(buf, len, "fw_major: %u\n", mt->fw_major);
++	len += sysfs_emit_at(buf, len, "fw_minor: %u\n", mt->fw_minor);
++	len += sysfs_emit_at(buf, len, "vin_mv: %u\n", mt->vin);
++	len += sysfs_emit_at(buf, len, "iin_ma: %u\n", mt->iin);
++	len += sysfs_emit_at(buf, len, "vrect_mv: %u\n", mt->vrect);
++	len += sysfs_emit_at(buf, len, "fop_period: %u\n", mt->fop_period);
++	len += sysfs_emit_at(buf, len, "ept: 0x%08x\n", mt->ept);
++	mutex_unlock(&mt->lock);
++
++	return len;
++}
++static DEVICE_ATTR_RO(tx_status);
++
++static struct attribute *mt5727_attrs[] = {
++	&dev_attr_tx_enable.attr,
++	&dev_attr_tx_coil.attr,
++	&dev_attr_tx_auto.attr,
++	&dev_attr_tx_status.attr,
++	NULL,
++};
++
++static const struct attribute_group mt5727_group = {
++	.attrs = mt5727_attrs,
++};
++
++/*
++ * 读取可选的 u16 属性。属性缺省时保留调用方设置的默认值，出现越界值
++ * 直接终止 probe，避免截断后写入宽度不符的寄存器字段。
++ */
++static int mt5727_prop_u16(struct device *dev, const char *name,
++			   u16 *value, u32 min, u32 max)
++{
++	u32 val;
++	int ret;
++
++	ret = device_property_read_u32(dev, name, &val);
++	if (ret)
++		return 0;
++
++	if (val < min || val > max) {
++		dev_err(dev, "invalid %s: %u, expected %u..%u\n",
++			name, val, min, max);
++		return -EINVAL;
++	}
++
++	*value = val;
++	return 0;
++}
++
++static int mt5727_parse_dt(struct mt5727 *mt)
++{
++	struct device *dev = &mt->client->dev;
++	int ret;
++
++	mt->ping_freq_khz = MT5727_TX_PING_FREQ_KHZ;
++	ret = mt5727_prop_u16(dev, "mediatek,ping-freq-khz",
++			      &mt->ping_freq_khz, 100, 150);
++	if (ret)
++		return ret;
++
++	mt->ping_interval_ms = MT5727_TX_PING_INTERVAL_MS;
++	ret = mt5727_prop_u16(dev, "mediatek,ping-interval-ms",
++			      &mt->ping_interval_ms, 10, 1000);
++	if (ret)
++		return ret;
++
++	mt->ping_ocp_ma = MT5727_TX_PING_OCP_MA;
++	ret = mt5727_prop_u16(dev, "mediatek,ping-ocp-ma",
++			      &mt->ping_ocp_ma, 100, 3000);
++	if (ret)
++		return ret;
++
++	mt->min_fop_khz = MT5727_TX_MIN_FOP_KHZ;
++	ret = mt5727_prop_u16(dev, "mediatek,min-fop-khz",
++			      &mt->min_fop_khz, 113, 145);
++	if (ret)
++		return ret;
++
++	mt->max_fop_khz = MT5727_TX_MAX_FOP_KHZ;
++	ret = mt5727_prop_u16(dev, "mediatek,max-fop-khz",
++			      &mt->max_fop_khz, mt->min_fop_khz, 145);
++	if (ret)
++		return ret;
++
++	mt->fod_th = MT5727_TX_FOD_TH;
++	ret = mt5727_prop_u16(dev, "mediatek,fod-threshold",
++			      &mt->fod_th, 0, U16_MAX);
++	if (ret)
++		return ret;
++
++	mt->fod_cnt = MT5727_TX_FOD_CNT;
++	ret = mt5727_prop_u16(dev, "mediatek,fod-count",
++			      &mt->fod_cnt, 0, 100);
++	if (ret)
++		return ret;
++
++	return 0;
++}
++
++static int mt5727_request_gpios(struct mt5727 *mt)
++{
++	struct device *dev = &mt->client->dev;
++
++	mt->gpio_enable = devm_gpiod_get(dev, "enable", GPIOD_OUT_LOW);
++	if (IS_ERR(mt->gpio_enable))
++		return dev_err_probe(dev, PTR_ERR(mt->gpio_enable),
++				     "cannot get enable GPIO\n");
++
++	mt->gpio_boost = devm_gpiod_get(dev, "boost", GPIOD_OUT_LOW);
++	if (IS_ERR(mt->gpio_boost))
++		return dev_err_probe(dev, PTR_ERR(mt->gpio_boost),
++				     "cannot get boost GPIO\n");
++
++	mt->gpio_pen_en = devm_gpiod_get(dev, "pen-en", GPIOD_OUT_LOW);
++	if (IS_ERR(mt->gpio_pen_en))
++		return dev_err_probe(dev, PTR_ERR(mt->gpio_pen_en),
++				     "cannot get pen coil GPIO\n");
++
++	mt->gpio_kb_en = devm_gpiod_get(dev, "keyboard-en", GPIOD_OUT_LOW);
++	if (IS_ERR(mt->gpio_kb_en))
++		return dev_err_probe(dev, PTR_ERR(mt->gpio_kb_en),
++				     "cannot get keyboard coil GPIO\n");
++
++	mt->gpio_int = devm_gpiod_get(dev, "int", GPIOD_IN);
++	if (IS_ERR(mt->gpio_int))
++		return dev_err_probe(dev, PTR_ERR(mt->gpio_int),
++				     "cannot get interrupt GPIO\n");
++
++	mt->gpio_hall_kb = devm_gpiod_get_optional(dev, "keyboard-hall",
++						   GPIOD_IN);
++	if (IS_ERR(mt->gpio_hall_kb))
++		return dev_err_probe(dev, PTR_ERR(mt->gpio_hall_kb),
++				     "cannot get keyboard hall GPIO\n");
++
++	mt->gpio_hall_pen = devm_gpiod_get_optional(dev, "pen-hall", GPIOD_IN);
++	if (IS_ERR(mt->gpio_hall_pen))
++		return dev_err_probe(dev, PTR_ERR(mt->gpio_hall_pen),
++				     "cannot get pen hall GPIO\n");
++
++	return 0;
++}
++
++static irqreturn_t mt5727_hall_isr(int irq, void *data);
++
++static int mt5727_request_hall_irq(struct mt5727 *mt,
++				   struct gpio_desc *gpio, const char *name,
++				   int *irq_out)
++{
++	struct device *dev = &mt->client->dev;
++	int irq;
++	int ret;
++
++	if (!gpio)
++		return 0;
++
++	irq = gpiod_to_irq(gpio);
++	if (irq < 0)
++		return irq;
++
++	ret = devm_request_irq(dev, irq, mt5727_hall_isr,
++			       IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING,
++			       name, mt);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot request %s IRQ\n", name);
++
++	*irq_out = irq;
++	return 0;
++}
++
++static irqreturn_t mt5727_hall_isr(int irq, void *data)
++{
++	struct mt5727 *mt = data;
++
++	mod_delayed_work(system_dfl_wq, &mt->hall_work, msecs_to_jiffies(100));
++	return IRQ_HANDLED;
++}
++
++static int mt5727_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct mt5727 *mt;
++	u16 hw_id;
++	int ret;
++
++	mt = devm_kzalloc(dev, sizeof(*mt), GFP_KERNEL);
++	if (!mt)
++		return -ENOMEM;
++
++	mt->client = client;
++	mt->coil = MT5727_COIL_KEYBOARD;
++	i2c_set_clientdata(client, mt);
++	mutex_init(&mt->lock);
++	INIT_WORK(&mt->irq_work, mt5727_irq_work);
++	INIT_DELAYED_WORK(&mt->hall_work, mt5727_hall_work);
++	INIT_DELAYED_WORK(&mt->monitor_work, mt5727_monitor_work);
++
++	ret = mt5727_parse_dt(mt);
++	if (ret)
++		return ret;
++
++	ret = mt5727_request_gpios(mt);
++	if (ret)
++		return ret;
++
++	/* 读一次硬件 ID 与芯片信息，确认总线和供电都通 */
++	ret = mt5727_power_on(mt);
++	if (ret)
++		return ret;
++
++	ret = mt5727_read_word(mt, MT5727_REG_HW_CHIP_ID, &hw_id);
++	if (!ret)
++		ret = mt5727_chip_info(mt);
++	mt5727_power_off(mt);
++
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot talk to the chip\n");
++
++	if (hw_id != MT5727_HW_CHIP_ID && hw_id != MT5727_CHIP_ID)
++		return dev_err_probe(dev, -ENODEV,
++				     "unexpected chip ID 0x%04x\n", hw_id);
++
++	mt->hw_id = hw_id;
++
++	if (client->irq <= 0)
++		return dev_err_probe(dev, -EINVAL,
++				     "missing interrupt line\n");
++
++	mt->irq = client->irq;
++	ret = devm_request_irq(dev, mt->irq, mt5727_interrupt,
++			       IRQF_TRIGGER_FALLING | IRQF_NO_AUTOEN,
++			       "mt5727", mt);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot request IRQ\n");
++
++	ret = mt5727_request_hall_irq(mt, mt->gpio_hall_kb,
++				      "mt5727-keyboard-hall",
++				      &mt->hall_kb_irq);
++	if (ret)
++		return ret;
++	ret = mt5727_request_hall_irq(mt, mt->gpio_hall_pen,
++				      "mt5727-pen-hall",
++				      &mt->hall_pen_irq);
++	if (ret)
++		return ret;
++
++	mt->auto_enabled = mt->gpio_hall_kb || mt->gpio_hall_pen;
++
++	ret = devm_device_add_group(dev, &mt5727_group);
++	if (ret)
++		return ret;
++
++	dev_info(dev,
++		 "MT5727 ready, chip 0x%04x, fw %u.%u\n",
++		 mt->chip_id, mt->fw_major, mt->fw_minor);
++
++	if (mt->auto_enabled)
++		mod_delayed_work(system_dfl_wq, &mt->hall_work,
++				 msecs_to_jiffies(200));
++
++	return 0;
++}
++
++/*
++ * 先注销 sysfs 属性，再清除自动启动标志并停止发射，最后同步取消全部工作项。
++ *
++ * sysfs 属性必须在清理工作项之前移除：tx_auto_store() 取得锁后会重新置位
++ * auto_enabled 并调度 hall_work。kernfs 的移除操作会等待正在执行的访问结束，
++ * 并阻止后续访问，因此之后不会再有新的工作项被调度。
++ *
++ * 停发射时使用的 disable_irq_nosync 不会等待正在执行的中断处理，随后补一次
++ * disable_irq() 才能确认中断处理已经结束；否则 ISR 可能在取消 irq_work 之后
++ * 重新调度它。
++ *
++ * hall_work 必须在 monitor_work 之前取消：hall_work 可以在停止发射之后重新
++ * 调用 mt5727_start_locked()，从而再次调度 monitor_work。若先取消
++ * monitor_work，重新调度的工作项会在 remove 返回、devres 释放资源之后运行。
++ */
++static void mt5727_remove(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct mt5727 *mt = i2c_get_clientdata(client);
++
++	device_remove_group(dev, &mt5727_group);
++
++	mutex_lock(&mt->lock);
++	mt->auto_enabled = false;
++	mt5727_stop_locked(mt);
++	mutex_unlock(&mt->lock);
++
++	disable_irq(mt->irq);
++
++	if (mt->hall_kb_irq > 0)
++		disable_irq(mt->hall_kb_irq);
++	if (mt->hall_pen_irq > 0)
++		disable_irq(mt->hall_pen_irq);
++
++	cancel_work_sync(&mt->irq_work);
++	cancel_delayed_work_sync(&mt->hall_work);
++	cancel_delayed_work_sync(&mt->monitor_work);
++}
++
++static const struct of_device_id mt5727_of_match[] = {
++	{ .compatible = "mediatek,mt5727" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt5727_of_match);
++
++static struct i2c_driver mt5727_driver = {
++	.driver = {
++		.name = "mt5727",
++		.of_match_table = mt5727_of_match,
++	},
++	.probe = mt5727_probe,
++	.remove = mt5727_remove,
++};
++module_i2c_driver(mt5727_driver);
++
++MODULE_DESCRIPTION("MediaTek MT5727 wireless power transmitter");
++MODULE_LICENSE("GPL");

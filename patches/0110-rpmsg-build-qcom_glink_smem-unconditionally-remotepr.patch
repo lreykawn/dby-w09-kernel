@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lreykawn <lreykawn@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 17:29:36 +0800
+Subject: [PATCH] rpmsg: build qcom_glink_smem unconditionally; remoteproc:
+ QCOM_RPROC_COMMON
+
+Two build-graph fixes without which ADSP never comes up:
+
+  qcom_glink_smem is only built when CONFIG_RPMSG_QCOM_GLINK_SMEM is
+  set, and the platform does not select it. Building it in matches
+  what the vendor kernel does.
+
+  QCOM_RPROC_COMMON defaults to n and is selected by each rproc
+  driver, but the ADSP node here probes through a path that does not
+  select it, so the common layer was missing.
+
+Both are hacks in the sense that the proper fix is DT/select wiring,
+but they are what makes the coprocessors start on this board today.
+---
+ drivers/remoteproc/Kconfig | 1 +
+ drivers/rpmsg/Makefile     | 2 +-
+ 2 files changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/remoteproc/Kconfig b/drivers/remoteproc/Kconfig
+index c521c74..5ed7e9c 100644
+--- a/drivers/remoteproc/Kconfig
++++ b/drivers/remoteproc/Kconfig
+@@ -168,6 +168,7 @@ config QCOM_PIL_INFO
+ 
+ config QCOM_RPROC_COMMON
+ 	tristate
++	default y
+ 	select AUXILIARY_BUS
+ 
+ config QCOM_Q6V5_COMMON
+diff --git a/drivers/rpmsg/Makefile b/drivers/rpmsg/Makefile
+index 1e02b58..5feb4b7 100644
+--- a/drivers/rpmsg/Makefile
++++ b/drivers/rpmsg/Makefile
+@@ -8,6 +8,6 @@ CFLAGS_qcom_glink_native.o	:= -I$(src)
+ qcom_glink-objs			:= qcom_glink_native.o qcom_glink_ssr.o
+ obj-$(CONFIG_RPMSG_QCOM_GLINK) += qcom_glink.o
+ obj-$(CONFIG_RPMSG_QCOM_GLINK_RPM) += qcom_glink_rpm.o
+-obj-$(CONFIG_RPMSG_QCOM_GLINK_SMEM) += qcom_glink_smem.o
+ obj-$(CONFIG_RPMSG_QCOM_SMD)	+= qcom_smd.o
+ obj-$(CONFIG_RPMSG_VIRTIO)	+= virtio_rpmsg_bus.o
++obj-y += qcom_glink_smem.o

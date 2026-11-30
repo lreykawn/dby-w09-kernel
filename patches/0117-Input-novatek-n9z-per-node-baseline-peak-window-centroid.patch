@@ -1,0 +1,968 @@
+From 9c6a96bc3e8b52214d3f65858cd16627679ff8d3 Mon Sep 17 00:00:00 2001
+From: lreykawn <lreykawn@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 03:18:46 +0800
+Subject: [PATCH] Input: novatek-n9z - per-node baseline, peak-window centroid, threshold 300
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+对照 youzjuzi/dby-w09-kernel 的 nt36523-thp 实现后，补上三处根本差异。
+三者叠加后静置底噪从 ±400 降到 ±68，指腹过门限节点数翻倍。
+
+1) 每节点动态基线（dyn_baseline/base_frames/base_resets）
+   原来 delta = raw - 0x8000（全阵列共用一个零点）。实测每个节点零点
+   自带 ±400 固定偏置（rest_min/rest_max 五次采样稳定在 -398/+434），
+   零点偏 +434 的节点手指要产生 1034 的信号才越过 600 门限。改为预热
+   16 帧取平均建基线、之后每帧慢跟踪、有节点达门限则整帧冻结、掉
+   -300 则重置该节点，与厂商 AFE HAL 的做法一致。
+
+2) 峰值窗口质心（centroid_radius，默认 2）
+   连通域质心会把远处碎片和邻指边缘一起吃进来，形状一变质心就漂。
+   改成以峰为中心 2r+1 方窗内取 delta > threshold_low 的节点加权，
+   与 nt36523-thp 的 5×5 窗口一致。另加 peak_interp（峰值三点抛物线
+   插值）与 centroid_pow（可切 d² 加权）作为可选。
+
+3) 门限与判掌维度解耦
+   threshold 600 → 300（nt36523-thp 用 signal>=300）。600 是没有动态
+   基线时代的数值，底噪 ±68 之后白白浪费 6 倍信噪比。但 palm_* 一组
+   门限全是在「600 门限下的节点数」标定的，直接跟着降会让正常手指被
+   当手掌丢掉 —— 所以新增 palm_ref=600，判掌只数超过它的强节点
+   （strong_n），ABS_MT_TOUCH_MAJOR 也用它，libinput 看到的值不变。
+   noise_area 的峰值门限同样从「1.25×threshold」解耦成绝对量
+   noise_peak=800，否则 threshold 一降，外圈 AFE 暂态（峰值 592~624）
+   就能过判据，重现 11-29 那次每 3.5 s 点开快速设置的「卡死」。
+
+实测：静置 45 s，threshold 600 与 300 均为 0 个触点、底噪 ±68；
+140 也干净，取 300 对齐厂商并留 4.4σ 余量。
+---
+ drivers/input/touchscreen/novatek-n9z-afe.c | 716 ++++++++++++++++++--
+ drivers/input/touchscreen/novatek-n9z.h     |  24 +
+ 2 files changed, 697 insertions(+), 43 deletions(-)
+
+diff --git a/drivers/input/touchscreen/novatek-n9z-afe.c b/drivers/input/touchscreen/novatek-n9z-afe.c
+index 086dc34..4a4c08f 100644
+--- a/drivers/input/touchscreen/novatek-n9z-afe.c
++++ b/drivers/input/touchscreen/novatek-n9z-afe.c
+@@ -25,10 +25,92 @@
+ 
+ #include "novatek-n9z.h"
+ 
+-static unsigned int threshold = 0x400;
++/*
++ * 触点种子门限。
++ *
++ * 600 是「没有动态基线」时代的数值：那时每个节点的零点自带 ±400 固定
++ * 偏置，底噪 ±400，门限只能抬高到 600 才不误检，代价是指腹只剩 3~4 个
++ * 节点过线、质心量化粒度 50 px。
++ *
++ * 2026-11-29 加上每节点动态基线后底噪降到 ±68（rest_min/rest_max 实测），
++ * 静置 15 s 实测：threshold 300 / 260 / 220 / 180 / 140 全部 0 个触点，
++ * 也就是 600 这个门限已经白白浪费了 6 倍信噪比。这里取 300 —— 和
++ * nt36523-thp 的 s32 signal>=300 完全对齐，留 4.4σ 余量。
++ *
++ * 判掌维度不用这个门限，见 palm_ref。
++ */
++static unsigned int threshold = 300;
+ module_param(threshold, uint, 0644);
+ MODULE_PARM_DESC(threshold, "触点判定阈值，节点相对基线的偏移量");
+ 
++/*
++ * 滞后阈值：种子门限高、生长门限低。
++ *
++ * 只用一个门限时，指腹过线的连通域只有 3~4 个节点（2026-11-29 实测
++ * hist 中位 3、p90 4）。质心在这种面积上算，量化粒度约 50 px，落点
++ * 抖、点击偏 —— 这是「点击体感差」的主因。
++ *
++ * 而把门限整体降到 350 以下会让底噪爆掉（实测 260 时静置 10 s 冒出
++ * 11739 个伪区域），因为面板信噪比本来就不允许低门限。
++ *
++ * 所以分两步：仍用 threshold 挑种子（保证不会凭空生出触点，静置
++ * 30 s 的 noise_dropped 增量为 0 就是证据），再只从种子出发用更低
++ * 的生长门限把整个指腹扩张出来。孤立噪声没有种子，永远进不来。
++ *
++ * 0 表示关闭滞后，退化为单门限的老行为。
++ */
++static unsigned int threshold_low = 200;
++module_param(threshold_low, uint, 0644);
++MODULE_PARM_DESC(threshold_low,
++		 "滞后生长门限：种子仍用 threshold，连通域向外扩张用它，0 关闭");
++
++/*
++ * 生长半径上限（节点数）。双指靠拢时两团低阈值区域会在指缝里连成一
++ * 片，把两个触点并成一个 —— 那会直接废掉缩放和双指手势。按 1 节点
++ * ≈ 50 px ≈ 1.1 cm 算，正常两指中心距 2~4 节点，限制扩张 2 层就能
++ * 补全指腹又跨不过指缝。0 表示不限半径。
++ */
++static unsigned int grow_radius = 2;
++module_param(grow_radius, uint, 0644);
++MODULE_PARM_DESC(grow_radius, "滞后生长半径上限（节点），0 不限");
++
++/* stack[] 里每个元素打包「节点索引 | 生长深度」：索引占低 11 位
++ * （NVT_NODE_COUNT = 1600 < 2048），深度占高位。 */
++#define NVT_STACK_IDX_MASK	0x7ff
++
++/*
++ * 峰值抛物线插值。
++ *
++ * 面板在这块屏上的信噪比决定了「过门限的节点数」很少：threshold=600
++ * 时指腹只有 3~4 个节点，加上 threshold_low 生长最多到 8~14 个
++ * （2026-11-29 实测 hist p50 仍在 5~6）。质心的量化粒度就是 1 节点
++ * ≈ 50 px，点击落点偏一格就点错图标 —— 这是「点击体感差」剩下的
++ * 那一半。
++ *
++ * 扩大面积走到头了（再降门限就吸噪），所以换维度：峰值附近三个点
++ * 的幅度是有梯度的（实测 1088 / 950 / 700 这一档），用 2D 抛物线
++ * 拟合能把节点位置还原到亚节点精度，典型 0.1 节点 ≈ 5 px，比面积
++ * 加权质心的 ±0.3~0.5 节点好一个量级。
++ *
++ * 用 argmax 而不是质心做基准：信号最强处梯度最可靠。单指单峰时
++ * 这没有歧义；两根手指靠得近时它们本来就是两个 blob，各自 argmax。
++ *
++ * 0 = 关闭（退回面积加权质心）。
++ */
++static unsigned int peak_interp;
++module_param(peak_interp, uint, 0644);
++MODULE_PARM_DESC(peak_interp,
++		 "峰值 2D 抛物线插值求亚节点位置，1 开启，0 用面积加权质心");
++
++/*
++ * 剖面诊断：开启后在触点建立时按 0.5 s 节流把峰值周围 5×5 节点的
++ * delta 打进内核日志，用来确认剖面到底有没有梯度、插值是否合理。
++ * 必须显式打开，默认 0。
++ */
++static unsigned int dump_blob;
++module_param(dump_blob, uint, 0644);
++MODULE_PARM_DESC(dump_blob, "诊断：打印触点峰值周围 5x5 节点幅度");
++
+ static bool swap_xy;
+ module_param(swap_xy, bool, 0644);
+ MODULE_PARM_DESC(swap_xy, "交换行列轴");
+@@ -217,6 +299,97 @@ module_param(palm_shape_min, uint, 0644);
+ MODULE_PARM_DESC(palm_shape_min,
+ 		 "启用形状判掌的最小面积；实测指腹上限 9 节点，0 表示不限");
+ 
++/*
++ * 判掌是**逐区域**的事，不该升级成「整块屏幕停摆」。
++ *
++ * 原来的实现是：任何一帧出现一个 ≥ palm_area 的大区域，就把之后
++ * 300 ms 内的**所有**触点清零（NVT_PALM_LOCK_MS），理由是整掌被
++ * 固件拆碎后碎片面积与手指重叠。代价是：掌根/拇指一压在屏上，
++ * 另一只手的手指也一起死 —— 而鸿蒙的 StylusAFT 是逐触点分级抑制，
++ * 手指始终保留（F104）。两者是相反的架构。
++ *
++ * 做成可关的时间窗：默认 300 ms 保持旧行为，设 0 就只丢触发它的
++ * 那一帧（大区域本身照丢，碎片交给形状/边缘判据）。A/B 只需要
++ * `echo 0 > /sys/module/novatek_n9z/parameters/palm_lock_ms`。
++ */
++static unsigned int palm_lock_ms = 300;
++module_param(palm_lock_ms, uint, 0644);
++MODULE_PARM_DESC(palm_lock_ms,
++		 "判掌后整块面板停摆的毫秒数，0 = 只丢那一帧（只按区域丢）");
++
++/*
++ * 触点闪烁吸收（2026-11-29 实测）。
++ *
++ * 指腹在本面板上的峰值只有 **800~1450**（`ABS_MT_PRESSURE` 实测 p10=50 /
++ * p50=66 / p90=87，×16 即峰值），而 `threshold` 是 600 —— 两者只差 25%。
++ * 手指滑动时接触面积一变，峰值抖到 600 以下就**整帧一个节点都没有**，
++ * 面板报 0 个触点。
++ *
++ * 实测 35 秒正常使用（792 帧有效记录）里出现 **66 次 0 触点帧**，其中
++ * 20 次在 300 ms 内又回来（p50 9 ms）；而同一时段内核里「孤立节点丢弃」
++ * 只有 39 次、与这 66 次重合的仅 **2 次** —— 所以不是判据丢的，是信号
++ * 真的掉下去了。宿主看到的是「手指还按着但触点消失」，一次滑动被切成
++ * 好几段：惯性滚动中断、长按取消、拖动断开，体感就是「手触很不跟手」。
++ *
++ * 真抬手会**连续多帧**为 0，所以把「0 触点」延迟 touch_hold_frames 帧
++ * 再释放，期间沿用上一帧的位置。2 帧 ≈ 17 ms @120 Hz，比手指物理抬起
++ * 的抖动小得多；判掌/触点过多这类**主动丢弃不走这条**（见 rejected）。
++ */
++static unsigned int touch_hold_frames = 2;
++module_param(touch_hold_frames, uint, 0644);
++MODULE_PARM_DESC(touch_hold_frames,
++		 "整帧 0 触点时保持上一帧位置几帧再释放（吸收信号抖动），0 关闭");
++
++/*
++ * 判掌计数器（只读）。调参不能靠猜：这五项分别对应一条丢弃判据，
++ * 加一个面积直方图，用户正常用一段时间就能看出到底哪条在误杀。
++ * 任何一项写 0 清零全部，便于分工况重测。
++ */
++static unsigned int drop_palm_area;	/* 面积 ≥ palm_area */
++static unsigned int drop_palm_edge;	/* 边缘中等面积 */
++static unsigned int drop_palm_shape;	/* 形状（长轴/轴比） */
++static unsigned int drop_multi;		/* 触点过多，整帧丢 */
++static unsigned int lock_frames;	/* 被判掌时间窗清零的帧数 */
++static unsigned int max_blob_area;	/* 见过的最大的连通域节点数 */
++/* 面积直方图：<8 / 8-15 / 16-23 / 24-47 / >=48 */
++static unsigned int hist_finger, hist_mid, hist_20, hist_24, hist_big;
++
++static int palm_stat_set(const char *val, const struct kernel_param *kp)
++{
++	drop_palm_area = drop_palm_edge = drop_palm_shape = 0;
++	drop_multi = lock_frames = max_blob_area = 0;
++	hist_finger = hist_mid = hist_20 = hist_24 = hist_big = 0;
++	return 0;
++}
++
++static const struct kernel_param_ops palm_stat_ops = {
++	.set = palm_stat_set,
++	.get = param_get_uint,
++};
++
++module_param_cb(drop_palm_area, &palm_stat_ops, &drop_palm_area, 0644);
++MODULE_PARM_DESC(drop_palm_area, "被面积判据丢弃的区域数（只读，写 0 清零）");
++module_param_cb(drop_palm_edge, &palm_stat_ops, &drop_palm_edge, 0644);
++MODULE_PARM_DESC(drop_palm_edge, "被边缘握持判据丢弃的区域数");
++module_param_cb(drop_palm_shape, &palm_stat_ops, &drop_palm_shape, 0644);
++MODULE_PARM_DESC(drop_palm_shape, "被形状判据丢弃的区域数");
++module_param_cb(drop_multi, &palm_stat_ops, &drop_multi, 0644);
++MODULE_PARM_DESC(drop_multi, "触点过多导致整帧丢弃的次数");
++module_param_cb(lock_frames, &palm_stat_ops, &lock_frames, 0644);
++MODULE_PARM_DESC(lock_frames, "被判掌时间窗清零的帧数（含触发帧）");
++module_param_cb(max_blob_area, &palm_stat_ops, &max_blob_area, 0644);
++MODULE_PARM_DESC(max_blob_area, "见过的最大连通域节点数");
++module_param_cb(hist_finger, &palm_stat_ops, &hist_finger, 0644);
++MODULE_PARM_DESC(hist_finger, "面积 1-7 的区域累计数");
++module_param_cb(hist_mid, &palm_stat_ops, &hist_mid, 0644);
++MODULE_PARM_DESC(hist_mid, "面积 8-15 的区域累计数");
++module_param_cb(hist_20, &palm_stat_ops, &hist_20, 0644);
++MODULE_PARM_DESC(hist_20, "面积 16-23 的区域累计数");
++module_param_cb(hist_24, &palm_stat_ops, &hist_24, 0644);
++MODULE_PARM_DESC(hist_24, "面积 24-47 的区域累计数");
++module_param_cb(hist_big, &palm_stat_ops, &hist_big, 0644);
++MODULE_PARM_DESC(hist_big, "面积 >=48 的区域累计数");
++
+ /*
+  * 形状诊断：非 0 时每 16 帧把当前帧每个触点的 area / 长轴 / 轴比
+  * 打到内核日志，用于在真实掌压下校准 palm_major / palm_ratio。
+@@ -259,28 +432,152 @@ module_param(edge_fix, uint, 0644);
+ MODULE_PARM_DESC(edge_fix, "阵列边界的质心偏置修正，0 关闭");
+ 
+ /*
+- * 孤立单节点尖峰抑制。
++ * AFE 基线暂态抑制。
+  *
+- * 静置无触摸时 AFE 平均每 20 s 左右吐出一帧，其中只有阵列首节点
+- * （第 0 行第 0 列）越过阈值，实测 peak 608~623、面积 1 个节点。
+- * 真手指压在面板任何位置都至少激发 3 个相邻节点（中央 7~9，角落 3），
+- * 单个节点过阈的信号不可能来自接触，是 AFE 基线更新的暂态。
++ * 静置无触摸时 AFE 会周期性吐出一帧，其中只有**阵列最外一圈**的单个
++ * 节点越过阈值，实测 peak 592~624、面积 1 个节点（seed_n=1）。真手指
++ * 压在面板任何位置都至少激发 3 个相邻节点（中央 7~9，角落 3），单个
++ * 节点过阈的信号不可能来自接触，是 AFE 基线更新的暂态。
+  *
+- * 这类尖峰解算出来的坐标正好是 (0,0)，上报后在桌面左上角形成一次
+- * 10 ms 的点击。2026-11-24 实测它连续点开了放在该位置的「重启到
+- * 鸿蒙」图标，确认框反复弹出。
++ * 位置不是固定的：2026-11-24 实测在 (0,0)（左上角，曾连续点开桌面
++ * 左上角的「重启到鸿蒙」图标），2026-11-29 实测在 (1,31)（右上角，
++ * 每 3.5 s 一次，反复点开 GNOME 顶栏的快速设置）。两者的共同点是
++ * **都在阵列最外一圈**，内部节点静置时从不冒点。
+  *
+- * 判据取「面积不超过 noise_area 且峰值不到阈值的 1.25 倍」，把刚跨过
+- * 阈值的单节点尖峰和真实轻触（峰值随面积一起长）分开；0 关闭。
++ * 判据取「在阵列外圈 + 过阈节点数不超过 noise_area + 峰值低于
++ * noise_peak」，把这类单节点尖峰和真实轻触（峰值随面积一起长）分开；
++ * 0 关闭。
++ *
++ * 注意：threshold_low（生长门限）会把这类尖峰从 1 个节点长成 8~9 个
++ * 节点，面积判据因此失效 —— 必须限定位置，且维度用 seed_n。
++ *
++ * 峰值的比较基准**不能**再写成「threshold 的 1.25 倍」：threshold 是
++ * 可调量，动态基线把底噪压到 ±70 之后它从 600 降到 300，1.25 倍跟着
++ * 掉到 375，而暂态的实测峰值是 592~624 —— 判据直接失效，外圈又开始
++ * 每 3.5 s 点一次顶栏（2026-11-29 那次「卡死」就是这么来的）。所以
++ * 单独给一个绝对门限 noise_peak，与 threshold 解耦。
+  */
+ static unsigned int noise_area = 1;
+ module_param(noise_area, uint, 0644);
+ MODULE_PARM_DESC(noise_area,
+-		 "孤立噪声抑制：面积不大于该值且峰值低于 1.25×阈值 的触点丢弃，0 关闭");
++		 "孤立噪声抑制：过阈节点数不大于该值时按峰值判据丢弃，0 关闭");
++
++static unsigned int noise_peak = 800;
++module_param(noise_peak, uint, 0644);
++MODULE_PARM_DESC(noise_peak,
++		 "外圈单节点尖峰的峰值上限：低于它才丢。实测暂态 592~624，真轻触 800 以上");
++
++/*
++ * 判掌用的「强节点」门限（palm_ref）。
++ *
++ * 动态基线（dyn_baseline）把底噪从 ±400 压到 ±70 之后，触点判定门限
++ * 从 600 降到 300（对齐 nt36523-thp 的取值）才能拿到足够多的节点。
++ * 但 palm_area / palm_edge_area / palm_shape_min / edge_ghost_area 这
++ * 一组门限全是在「600 门限下的节点数」上标定的（指腹 3~4、掌侧 12~23），
++ * 换门限就得全部重标 —— 而重标错了的后果是「正常手指被当手掌丢掉，
++ * 手触全死」。
++ *
++ * 所以判掌维度单独用 strong_n：只数 delta 超过 palm_ref 的节点，默认
++ * 600 正好等于老门限，所有判掌参数和工作方式都不变。触摸判定用低门限
++ * 拿精度，判掌用高门限保安全，两条互不干扰。
++ */
++static unsigned int palm_ref = 600;
++module_param(palm_ref, uint, 0644);
++MODULE_PARM_DESC(palm_ref,
++		 "判掌维度：只有 delta 超过该值的节点计入 palm_* 判据（默认 600）");
+ 
+ static unsigned int noise_dropped;
+ module_param(noise_dropped, uint, 0444);
+-MODULE_PARM_DESC(noise_dropped, "累计丢弃的孤立单节点尖峰数（只读）");
++MODULE_PARM_DESC(noise_dropped, "累计丢弃的 AFE 基线暂态尖峰数（只读）");
++
++/*
++ * 静置基线诊断（只读）。
++ *
++ * 驱动把每个节点换算成 delta = raw − 0x8000，也就是假设 AFE 输出的是
++ * 「以 32768 为零点的偏差」。如果面板的硬件基线真的在这个零点上，静置
++ * 无触摸时 rest_avg 应该接近 0、rest_min/rest_max 在 ±100 以内。
++ *
++ * 一旦 rest_avg 长时间偏离 0，说明零点漂了：整个信号会被平移，等效于
++ * 把 threshold 抬高或压低几百 —— 表现就是「手指压下去只有 1~2 个节点
++ * 过门限，面积变小、坐标变糙」。nt36523-thp 那边是自己维护动态基线来
++ * 解决这个问题的，这里先只做观测。
++ *
++ * 只在「本帧一个触点都没有」时更新，代表静置状态。
++ */
++static int rest_min, rest_max, rest_avg;
++module_param(rest_min, int, 0444);
++MODULE_PARM_DESC(rest_min, "静置帧 delta 最小值（只读诊断）");
++module_param(rest_max, int, 0444);
++MODULE_PARM_DESC(rest_max, "静置帧 delta 最大值（只读诊断）");
++module_param(rest_avg, int, 0444);
++MODULE_PARM_DESC(rest_avg, "静置帧 delta 平均值（只读诊断，偏离 0 说明基线零点漂了）");
++
++/*
++ * 每节点动态基线（见 novatek-n9z.h 里 base[] 的注释）。
++ *
++ * 1 = 启用（默认）：每个节点减自己的零点，把固定图案噪声的 ±400 消掉。
++ * 0 = 退回老行为：所有节点一律减 0x8000。
++ *
++ * 关掉它就能一眼看出两版的差别 —— 开着时 rest_min/rest_max 应该收敛
++ * 到 ±100 以内，面积也会明显变大。
++ */
++static unsigned int dyn_baseline = 1;
++module_param(dyn_baseline, uint, 0644);
++MODULE_PARM_DESC(dyn_baseline, "每节点动态基线：1=启用（默认），0=全部减 0x8000（老行为）");
++
++static unsigned int base_frames = 16;
++module_param(base_frames, uint, 0644);
++MODULE_PARM_DESC(base_frames, "建立动态基线时平均的帧数（默认 16，约 66 ms）");
++
++static unsigned int base_resets;
++module_param(base_resets, uint, 0444);
++MODULE_PARM_DESC(base_resets, "基线因信号 ≤−300 被重置的节点次数（只读）");
++
++/*
++ * 质心加权指数。
++ *
++ * 默认 1 = 经典面积加权质心。面板给的信号是「中心强、边缘弱」的高斯
++ * 状分布，而指腹只有 5~10 个节点过门限 —— 边缘那几个节点的 delta 时
++ * 有时无，用一次方加权时它们的权重和峰值节点相当，质心就跟着晃。
++ * 实测静止按住时坐标来回抖 ±10~20 px，抬笔前最后一帧最远偏 52 px
++ * （信号掉到只剩 1 个种子，质心被拉向一侧）。
++ *
++ * 改成二次方加权后权重向峰值集中，边缘节点的影响按平方衰减，坐标
++ * 更贴真正的接触中心。
++ *
++ * 注意：二阶矩（major_axis / axis_ratio，形状判掌用）仍然按一次方累加，
++ * 不受这个参数影响 —— 判掌门限是照着一阶矩的面积标定的。
++ */
++static unsigned int centroid_pow = 1;
++module_param(centroid_pow, uint, 0644);
++MODULE_PARM_DESC(centroid_pow,
++		 "质心加权指数：1=面积加权（默认），2=按 delta² 加权，坐标更贴峰值");
++
++/*
++ * 峰值窗口质心半径（单位：节点）。
++ *
++ * 0 = 用整个连通域算加权质心（老行为）。非 0 时改成只取**以峰值为中心、
++ * 边长 2·r+1 的方窗**内、delta 超过 threshold_low 的节点来算质心。
++ *
++ * 依据是 youzjuzi/dby-w09-linux 的 nt36523-thp 实现（GPL-2.0，同设备、
++ * 同 NT36523 TDDI，其多指与单指坐标都是「峰值 ±2 节点的 5×5 窗口 +
++ * 一次方加权」，且窗口内每个节点归属最近的峰）。差别在于：连通域会
++ * 把远处的碎片和隔壁手指的边缘一起算进质心，形状一变质心就漂；固定
++ * 窗口只看峰附近，边缘节点时有时无的影响被限制在窗口内。
++ *
++ * 注意窗口只影响**坐标**：判掌、多指分割、面积上报仍然用完整连通域。
++ */
++static unsigned int centroid_radius = 2;
++module_param(centroid_radius, uint, 0644);
++MODULE_PARM_DESC(centroid_radius,
++		 "峰值窗口质心半径（节点）：0=整块连通域质心，2=峰±2节点 5×5 窗口");
++
++/* 阵列最外一圈：AFE 基线更新的暂态只在这里冒出来 */
++static bool nvt_is_edge_node(int row, int col)
++{
++	return row <= 1 || row >= NVT_ROWS - 2 ||
++	       col <= 1 || col >= NVT_COLS - 2;
++}
+ 
+ /*
+  * 滑动计数，给用户态的滑动提频用。
+@@ -817,6 +1114,40 @@ static bool nvt_edge_ghost(const struct nvt_data *ts, int row_node)
+ 	return false;
+ }
+ 
++/*
++ * 把峰值周围 5×5 节点的 delta 打成一行（见 dump_blob）。剖面到底是不是
++ * 平滑的、插值有没有梯度可用，看这个最直接 —— 免得再靠猜。
++ */
++static void nvt_dump_blob(const struct nvt_data *ts, int idx, int peak)
++{
++	char buf[256];
++	int pr, pc, dr, dc;
++	int n = 0;
++
++	if (idx < 0)
++		return;
++
++	pr = idx / NVT_COLS;
++	pc = idx % NVT_COLS;
++	n += snprintf(buf + n, sizeof(buf) - n,
++		      "blob peak=%d r=%d c=%d:", peak, pr, pc);
++	for (dr = -2; dr <= 2; dr++) {
++		for (dc = -2; dc <= 2; dc++) {
++			int r = pr + dr, c = pc + dc;
++			int v = 0;
++
++			if (r >= 0 && r < NVT_ROWS && c >= 0 && c < NVT_COLS &&
++			    r * NVT_COLS + c < NVT_FRAME_NODES)
++				v = ts->delta[r * NVT_COLS + c];
++			if (n >= (int)sizeof(buf) - 8)
++				break;
++			n += snprintf(buf + n, sizeof(buf) - n, " %d", v);
++		}
++	}
++	dev_info_ratelimited(&ts->spi->dev, "%s\n", buf);
++}
++
++
+ /*
+  * 连通区域内部 8 邻域扩张。每个区域用信号强度加权计算质心，质心以
+  * 1/16 节点为单位，便于跟踪时比较小幅移动。帧尾两个位置没有节点，
+@@ -826,6 +1157,8 @@ static int nvt_scan_contacts(struct nvt_data *ts, struct nvt_contact *out)
+ {
+ 	int found = 0;
+ 	int i;
++	int grow = (threshold_low && threshold_low < threshold) ?
++		   (int)threshold_low : (int)threshold;
+ 
+ 	bitmap_zero(ts->visited, NVT_FRAME_NODES);
+ 
+@@ -835,7 +1168,10 @@ static int nvt_scan_contacts(struct nvt_data *ts, struct nvt_contact *out)
+ 		s64 vx, vy, cv, tr, disc, l1, l2, root;
+ 		int sa, sb, major_axis, axis_ratio;
+ 		int head = 0, tail = 0;
++		int seed_n = 0;
++		int strong_n = 0;
+ 		int peak = 0;
++		int peak_idx = -1;
+ 		int area, row_c, col_c, row_node, col_node, edge;
+ 
+ 		if (test_bit(i, ts->visited))
+@@ -845,22 +1181,44 @@ static int nvt_scan_contacts(struct nvt_data *ts, struct nvt_contact *out)
+ 
+ 		ts->stack[tail++] = i;
+ 		set_bit(i, ts->visited);
++		seed_n++;
+ 
+ 		while (head < tail) {
+-			int idx = ts->stack[head++];
++			int code = ts->stack[head++];
++			int idx = code & NVT_STACK_IDX_MASK;
++			int depth = code >> 11;
+ 			int row = idx / NVT_COLS;
+ 			int col = idx % NVT_COLS;
+ 			int d = ts->delta[idx];
+-
+-			sum_w += d;
+-			sum_x += (s64)col * d * 16;
+-			sum_y += (s64)row * d * 16;
++			int w = d;
++
++			/* 判掌维度：只数强节点（见 palm_ref） */
++			if (d > (int)palm_ref)
++				strong_n++;
++
++			/*
++			 * 二次方加权（见 centroid_pow）。除以 256 只是把量级
++			 * 拉回和 d 同一个数量级（d=600 → 1406），避免 s64 累加
++			 * 时把别处的假设撑爆。
++			 */
++			if (centroid_pow >= 2)
++				w = (int)((s64)d * d / 256);
++
++			sum_w += w;
++			sum_x += (s64)col * w * 16;
++			sum_y += (s64)row * w * 16;
+ 			/* 二阶矩按 “1/16 节点” 为单位累加：(col·16)² = col²·256 */
+ 			sum_xx += (s64)col * col * d * 256;
+ 			sum_yy += (s64)row * row * d * 256;
+ 			sum_xy += (s64)col * row * d * 256;
+-			if (d > peak)
++			if (d > peak) {
+ 				peak = d;
++				peak_idx = idx;
++			}
++
++			/* 到了半径上限就只统计、不再往外扩（见 grow_radius） */
++			if (grow_radius && depth >= (int)grow_radius)
++				continue;
+ 
+ 			for (int dr = -1; dr <= 1; dr++) {
+ 				for (int dc = -1; dc <= 1; dc++) {
+@@ -876,10 +1234,19 @@ static int nvt_scan_contacts(struct nvt_data *ts, struct nvt_contact *out)
+ 						continue;
+ 					if (test_bit(nidx, ts->visited))
+ 						continue;
+-					if (ts->delta[nidx] <= (int)threshold)
++					/*
++					 * 生长用低门限（见 threshold_low）：
++					 * 只从已经过种子的区域往外扩，
++					 * 孤立噪声没有种子进不来。
++					 */
++					if (ts->delta[nidx] <= grow)
+ 						continue;
++					if (ts->delta[nidx] > (int)threshold)
++						seed_n++;
+ 					set_bit(nidx, ts->visited);
+-					ts->stack[tail++] = nidx;
++					/* 深度饱和在 31：u16 打包只有 5 位可用 */
++					ts->stack[tail++] = nidx |
++						(min(depth + 1, 31) << 11);
+ 				}
+ 			}
+ 		}
+@@ -890,6 +1257,110 @@ static int nvt_scan_contacts(struct nvt_data *ts, struct nvt_contact *out)
+ 		area = tail;
+ 		row_c = DIV_ROUND_CLOSEST(sum_y, sum_w);
+ 		col_c = DIV_ROUND_CLOSEST(sum_x, sum_w);
++
++		/*
++		 * 峰值窗口质心（见 centroid_radius）。
++		 *
++		 * 只在峰附近 2·r+1 的方窗内取 delta 过 threshold_low 的节点
++		 * 做加权，窗口外的一律不参与。连通域的面积、判掌、多指
++		 * 分割都还是用完整连通域，这里只改坐标来源。
++		 *
++		 * 窗口里一个合格节点都没有时（峰落在阵列边缘、邻居全在
++		 * 门限下）保留上面的连通域质心，不要退回峰坐标。
++		 */
++		if (centroid_radius && peak_idx >= 0) {
++			int pr = peak_idx / NVT_COLS;
++			int pc = peak_idx % NVT_COLS;
++			int r = (int)centroid_radius;
++			s64 w2 = 0, sx2 = 0, sy2 = 0;
++			int rr, cc;
++
++			for (rr = pr - r; rr <= pr + r; rr++) {
++				if (rr < 0 || rr >= NVT_ROWS)
++					continue;
++				for (cc = pc - r; cc <= pc + r; cc++) {
++					int idx, d, wv;
++
++					if (cc < 0 || cc >= NVT_COLS)
++						continue;
++					idx = rr * NVT_COLS + cc;
++					if (idx >= NVT_FRAME_NODES)
++						continue;
++					d = ts->delta[idx];
++					if (d <= (int)threshold_low)
++						continue;
++					wv = d;
++					if (centroid_pow >= 2)
++						wv = (int)((s64)d * d / 256);
++					w2 += wv;
++					sx2 += (s64)cc * wv * 16;
++					sy2 += (s64)rr * wv * 16;
++				}
++			}
++			if (w2) {
++				row_c = DIV_ROUND_CLOSEST(sy2, w2);
++				col_c = DIV_ROUND_CLOSEST(sx2, w2);
++			}
++		}
++
++		/*
++		 * 峰值 2D 抛物线插值（见 peak_interp）。三点顶点公式：
++		 *   x* = 0.5·(y₋₁ − y₊₁) / (y₋₁ − 2y₀ + y₊₁)
++		 * 单位是节点，乘 16 换成 row_c/col_c 的定点单位。
++		 *
++		 * 两个轴都必须拿得到负分母（真正的局部峰）才换成插值点；
++		 * 任一轴是平台（den == 0，几个节点同值）或落在阵列边界，
++		 * 就整点退回加权质心 —— 否则会把位置硬拽到 argmax 那个
++		 * 角上，比质心还差。
++		 */
++		if (peak_interp && peak_idx >= 0) {
++			int pr = peak_idx / NVT_COLS;
++			int pc = peak_idx % NVT_COLS;
++			int d0 = ts->delta[peak_idx];
++			int dx = 0, dy = 0;
++			bool xok = false, yok = false;
++
++			if (pc > 0 && pc < NVT_COLS - 1) {
++				int dl = ts->delta[peak_idx - 1];
++				int dr = ts->delta[peak_idx + 1];
++				int den = dl - 2 * d0 + dr;
++
++				if (den < 0) {
++					dx = (dl - dr) * 8 / den;
++					if (dx > 8)
++						dx = 8;
++					else if (dx < -8)
++						dx = -8;
++					xok = true;
++				}
++			}
++			if (pr > 0 && pr < NVT_ROWS - 1) {
++				int du = ts->delta[peak_idx - NVT_COLS];
++				int dd = ts->delta[peak_idx + NVT_COLS];
++				int den = du - 2 * d0 + dd;
++
++				if (den < 0) {
++					dy = (du - dd) * 8 / den;
++					if (dy > 8)
++						dy = 8;
++					else if (dy < -8)
++						dy = -8;
++					yok = true;
++				}
++			}
++			if (xok && yok) {
++				int nr = pr * 16 + dy;
++				int nc = pc * 16 + dx;
++
++				/* 与质心相差超过 1.5 节点说明峰选歪了，别用 */
++				if (abs(nr - row_c) <= 24 &&
++				    abs(nc - col_c) <= 24) {
++					row_c = nr;
++					col_c = nc;
++				}
++			}
++		}
++
+ 		row_node = row_c >> 4;
+ 		col_node = col_c >> 4;
+ 		edge = min(min(col_node, NVT_COLS - 1 - col_node),
+@@ -928,25 +1399,64 @@ static int nvt_scan_contacts(struct nvt_data *ts, struct nvt_contact *out)
+ 		 */
+ 		axis_ratio = sb ? min((sa << 4) / sb, 999) : 0;
+ 
++		/*
++		 * 判掌判据用 strong_n（delta 超过 palm_ref 的节点数），不用
++		 * seed_n、更不用生长后的面积。
++		 *
++		 * 手掌与指腹在「强信号覆盖多少节点」上差一个量级，而在
++		 * 「生长后面积」上会互相靠拢 —— 所以维度必须是强节点。
++		 * 所有 palm_* 门限都是按「600 门限下的节点数」标定的
++		 * （指腹 3~4、掌侧 12~23），而触摸门限为了精度已经降到
++		 * 300；palm_ref=600 让判掌维度原封不动，两边解耦。
++		 */
++
+ 		/* 右边缘触摸产生的第 0 列鬼影，仅在同一行右侧有触点时丢弃 */
+-		if (col_node == 0 && area <= (int)edge_ghost_area &&
++		if (col_node == 0 && strong_n <= (int)edge_ghost_area &&
+ 		    nvt_edge_ghost(ts, row_node))
+ 			continue;
+ 
+-		/* 孤立单节点尖峰（见 noise_area 注释） */
+-		if (noise_area && area <= (int)noise_area &&
+-		    peak < (int)(threshold + threshold / 4)) {
++		/*
++		 * AFE 基线暂态（见 noise_area 注释）。
++		 *
++		 * 2026-11-29 更正：原先这条判据只看「面积 1 + 峰值不到
++		 * 1.25×阈值」，不看位置，结果把真实的轻触一起吃了 ——
++		 * dmesg 里成串的 "drop isolated node r=38 c=20 peak=704"
++		 * 全是手指轻点（位置分散、间隔约 1 s，正是用户在点）。
++		 * 但反过来只限 (0,0) 也不行：暂态会在阵列外圈任意位置
++		 * 冒出来（实测 (1,31)），漏掉的那个每 3.5 s 点一次 GNOME
++		 * 顶栏的快速设置，整台机器看起来「点不动」。
++		 *
++		 * 所以限「阵列最外一圈」，内部位置的单节点一律放行。
++		 */
++		if (noise_area && seed_n <= (int)noise_area &&
++		    nvt_is_edge_node(row_node, col_node) &&
++		    peak < (int)noise_peak) {
+ 			noise_dropped++;
+-			dev_info_ratelimited(&ts->spi->dev,
+-					     "drop isolated node r=%d c=%d peak=%d area=%d（累计 %u）\n",
+-					     row_node, col_node, peak, area,
+-					     noise_dropped);
++			dev_dbg_ratelimited(&ts->spi->dev,
++					    "drop edge transient r=%d c=%d peak=%d seed=%d（累计 %u）\n",
++					    row_node, col_node, peak, seed_n,
++					    noise_dropped);
+ 			continue;
+ 		}
+ 
++		/* 只统计「过了噪声门」的真实区域，便于看清手指与手掌的分布 */
++		if (area > (int)max_blob_area)
++			max_blob_area = area;
++		if (area < 8)
++			hist_finger++;
++		else if (area < 16)
++			hist_mid++;
++		else if (area < 24)
++			hist_20++;
++		else if (area < 48)
++			hist_24++;
++		else
++			hist_big++;
++
+ 		/* 大面积触点：整掌或大面积接触，同时启动碎片抑制窗口 */
+-		if (palm_area && area >= (int)palm_area) {
++		if (palm_area && strong_n >= (int)palm_area) {
+ 			ts->palm_blob_seen = true;
++			drop_palm_area++;
+ 			continue;
+ 		}
+ 
+@@ -955,9 +1465,10 @@ static int nvt_scan_contacts(struct nvt_data *ts, struct nvt_contact *out)
+ 		 * 手指」里分出来。面积不到 palm_shape_min 的一律放行，避免
+ 		 * 把单节点噪声、双指靠拢连成的窄条当手掌误杀。
+ 		 */
+-		if (area >= (int)palm_shape_min &&
++		if (strong_n >= (int)palm_shape_min &&
+ 		    ((palm_major && major_axis >= (int)palm_major) ||
+ 		     (palm_ratio && axis_ratio >= (int)palm_ratio))) {
++			drop_palm_shape++;
+ 			if (contact_diag)
+ 				dev_info_ratelimited(&ts->spi->dev,
+ 						     "palm shape: area=%d major=%d ratio=%d r=%d c=%d\n",
+@@ -967,23 +1478,35 @@ static int nvt_scan_contacts(struct nvt_data *ts, struct nvt_contact *out)
+ 		}
+ 
+ 		/* 边缘附近的中等面积触点：握持手掌 */
+-		if (palm_edge_area && area >= (int)palm_edge_area &&
+-		    edge <= (int)palm_edge_margin)
++		if (palm_edge_area && strong_n >= (int)palm_edge_area &&
++		    edge <= (int)palm_edge_margin) {
++			drop_palm_edge++;
+ 			continue;
++		}
+ 
+ 		if (contact_diag == 2 && !(ts->diag_frames & 15))
+ 			dev_info(&ts->spi->dev,
+-				 "touch shape: area=%d major=%d ratio=%d r=%d c=%d\n",
+-				 area, major_axis, axis_ratio,
++				 "touch shape: area=%d seed=%d major=%d ratio=%d r=%d c=%d\n",
++				 area, seed_n, major_axis, axis_ratio,
+ 				 row_node, col_node);
+ 
+ 		out[found].row = row_c;
+ 		out[found].col = col_c;
+ 		out[found].area = area;
+ 		out[found].pressure = min(peak / 16, 255);
+-		out[found].major = min(tail * 8, 255);
++		/*
++		 * ABS_MT_TOUCH_MAJOR 继续用 seed_n 换算，不跟着生长后的
++		 * 面积走：libinput 会拿 major 做触控板/触摸屏的掌心判定，
++		 * 值域从 3~4 跳到 20 会让它把正常手指当手掌。质心精度靠
++		 * full 面积（上面的 sum_w 加权），跟 major 无关。
++		 */
++		out[found].major = min(strong_n * 8, 255);
+ 		out[found].major_axis = major_axis;
+ 		out[found].axis_ratio = axis_ratio;
++
++		if (dump_blob && !found && !(ts->diag_frames & 63))
++			nvt_dump_blob(ts, peak_idx, peak);
++
+ 		found++;
+ 	}
+ 
+@@ -1218,10 +1741,72 @@ void nvt_process_frame(struct nvt_data *ts)
+ 	struct nvt_contact contacts[NVT_MAX_TOUCH] = { };
+ 	const u8 *p = ts->rx_buf + NVT_FRAME_NODE_OFFSET;
+ 	int count, i;
++	bool rejected = false;
+ 
+-	for (i = 0; i < NVT_FRAME_NODES; i++)
+-		ts->delta[i] = (s16)(get_unaligned_le16(p + i * 2) -
+-				     NVT_NODE_BASELINE);
++	if (dyn_baseline && !ts->base_ready) {
++		/*
++		 * 预热：采 base_frames 帧平均作为每节点基线，期间不上报
++		 * 触点（默认 16 帧 ≈ 66 ms）。delta 留全 0，scan 找不到
++		 * 种子，自然不会有触点冒出来。
++		 */
++		for (i = 0; i < NVT_FRAME_NODES; i++)
++			ts->base_sum[i] += get_unaligned_le16(p + i * 2);
++		if (++ts->base_count >= base_frames) {
++			for (i = 0; i < NVT_FRAME_NODES; i++)
++				ts->base[i] = (u16)(ts->base_sum[i] /
++						    ts->base_count);
++			ts->base_ready = true;
++		}
++		return;
++	}
++
++	if (dyn_baseline) {
++		bool freeze = false;
++		/*
++		 * 冻结门限跟着触点门限走，但不超过 300：只要有一个节点
++		 * 达到了「会被当成触点」的电平，就说明有手指压着，这一帧
++		 * 不能再动基线，否则手指会被一帧一个单位吃进基线、信号
++		 * 越来越弱。threshold 降到 300 之后冻结也得跟着降，否则
++		 * 峰值 300~600 的轻触压不住基线。
++		 */
++		int freeze_at = min_t(unsigned int, threshold, 300);
++
++		for (i = 0; i < NVT_FRAME_NODES; i++) {
++			int raw = get_unaligned_le16(p + i * 2);
++			int d = raw - (int)ts->base[i];
++
++			if (d >= freeze_at)
++				freeze = true;
++			if (d <= -300) {
++				ts->base[i] = (u16)raw;
++				base_resets++;
++				ts->base_resets++;
++				d = 0;
++			}
++			ts->delta[i] = (s16)d;
++		}
++		/*
++		 * 有节点信号 ≥300 说明有手指压着，这时不能动基线，否则
++		 * 手指会被一帧一个单位慢慢吃进基线、信号越来越弱。
++		 */
++		if (!freeze) {
++			for (i = 0; i < NVT_FRAME_NODES; i++) {
++				int raw = get_unaligned_le16(p + i * 2);
++
++				if (raw > (int)ts->base[i]) {
++					if (ts->base[i] < 0xffff)
++						ts->base[i]++;
++				} else if (raw < (int)ts->base[i]) {
++					if (ts->base[i])
++						ts->base[i]--;
++				}
++			}
++		}
++	} else {
++		for (i = 0; i < NVT_FRAME_NODES; i++)
++			ts->delta[i] = (s16)(get_unaligned_le16(p + i * 2) -
++					     NVT_NODE_BASELINE);
++	}
+ 
+ 	/* 帧尾两个位置没有对应节点，保持为 0 */
+ 	ts->delta[NVT_FRAME_NODES] = 0;
+@@ -1231,17 +1816,42 @@ void nvt_process_frame(struct nvt_data *ts)
+ 	ts->diag_frames++;
+ 	count = nvt_scan_contacts(ts, contacts);
+ 
++	/* 静置基线诊断（见 rest_avg 注释）：只在整帧无触点时更新 */
++	if (!count) {
++		int lo = 32767, hi = -32768;
++		s64 sum = 0;
++
++		for (i = 0; i < NVT_FRAME_NODES; i++) {
++			int d = ts->delta[i];
++
++			if (d < lo)
++				lo = d;
++			if (d > hi)
++				hi = d;
++			sum += d;
++		}
++		rest_min = lo;
++		rest_max = hi;
++		rest_avg = (int)(sum / NVT_FRAME_NODES);
++	}
++
+ 	/*
+ 	 * 整掌会先形成一个较大的区域，随后碎裂成多个与手指面积相近
+ 	 * 的小区域。大块出现后的一小段时间内丢弃所有触点，避免碎片
+ 	 * 逐个被当成轻触上报。
+ 	 */
+ 	if (ts->palm_blob_seen) {
+-		ts->palm_lock_until = jiffies +
+-				      msecs_to_jiffies(NVT_PALM_LOCK_MS);
++		if (palm_lock_ms) {
++			ts->palm_lock_until = jiffies +
++					      msecs_to_jiffies(palm_lock_ms);
++			lock_frames++;
++		}
+ 		count = 0;
++		rejected = true;
+ 	} else if (time_before(jiffies, ts->palm_lock_until)) {
++		lock_frames++;
+ 		count = 0;
++		rejected = true;
+ 	}
+ 
+ 	/*
+@@ -1250,9 +1860,29 @@ void nvt_process_frame(struct nvt_data *ts)
+ 	if (palm_max_contacts && count > (int)palm_max_contacts) {
+ 		dev_dbg_ratelimited(&ts->spi->dev,
+ 				    "palm rejected: %d contacts\n", count);
+-		ts->palm_lock_until = jiffies +
+-				      msecs_to_jiffies(NVT_PALM_LOCK_MS);
++		drop_multi++;
++		if (palm_lock_ms)
++			ts->palm_lock_until = jiffies +
++					      msecs_to_jiffies(palm_lock_ms);
+ 		count = 0;
++		rejected = true;
++	}
++
++	/*
++	 * 0 触点保持：信号抖到门限以下时面板会整帧报 0，手指其实还按着
++	 * （见 touch_hold_frames 注释）。主动判掌丢弃不走这条 —— 那时
++	 * 我们要的正是立刻收手。
++	 */
++	if (!count && !rejected && ts->touch_active && touch_hold_frames) {
++		if (ts->touch_hold < touch_hold_frames) {
++			ts->touch_hold++;
++			for (i = 0; i < NVT_MAX_TOUCH; i++) {
++				if (ts->prev[i].used)
++					contacts[count++] = ts->prev[i];
++			}
++		}
++	} else {
++		ts->touch_hold = 0;
+ 	}
+ 
+ 	/* 静置时固件仍持续中断，没有触点变化时不再产生空帧事件 */
+diff --git a/drivers/input/touchscreen/novatek-n9z.h b/drivers/input/touchscreen/novatek-n9z.h
+index d095b4a..157d161 100644
+--- a/drivers/input/touchscreen/novatek-n9z.h
++++ b/drivers/input/touchscreen/novatek-n9z.h
+@@ -231,9 +231,33 @@ struct nvt_data {
+ 	s16 delta[NVT_NODE_COUNT];
+ 	u16 stack[NVT_NODE_COUNT];
+ 	unsigned long visited[BITS_TO_LONGS(NVT_NODE_COUNT)];
++
++	/*
++	 * 每节点动态基线（见 dyn_baseline）。
++	 *
++	 * 面板的固定图案噪声让每个节点的零点在 0x8000 附近偏 ±400：实测
++	 * 静置一帧里 delta 的最小/最大值稳定在 −380~−398 / +426~445（五次
++	 * 采样几乎不变，是固定图案不是随机抖动）。用统一的 0x8000 去减，
++	 * 零点偏高的节点要产生 1000 的信号才越过 600 门限，偏低的两百就过
++	 * —— 同一根手指在不同位置过门限的节点数因此不同，面积和坐标都糙。
++	 *
++	 * 逐节点减自己的零点就能把 ±400 整体消掉。做法与
++	 * youzjuzi/dby-w09-linux 的 nt36523-thp（同设备同 NT36523 TDDI，
++	 * GPL-2.0）一致：预热 base_frames 帧取平均，之后每帧单向 ±1 跟踪，
++	 * 有节点信号 ≥300 时冻结（说明有手指，不能把手指吃进基线），
++	 * 信号 ≤−300 时该节点直接重置为当前 raw。
++	 */
++	u16 base[NVT_NODE_COUNT];
++	u32 base_sum[NVT_NODE_COUNT];
++	bool base_ready;
++	u32 base_count;
++	u32 base_resets;
++
+ 	struct nvt_contact prev[NVT_MAX_TOUCH];
+ 	unsigned int next_id;
+ 	bool touch_active;
++	/* 整帧 0 触点时已经保持了几帧（吸收信号抖动，见 touch_hold_frames） */
++	unsigned int touch_hold;
+ 	u32 x_max;
+ 	u32 y_max;
+ 
+-- 
+2.53.0
+

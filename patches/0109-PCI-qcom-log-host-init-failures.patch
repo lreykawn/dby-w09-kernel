@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lreykawn <lreykawn@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 17:29:35 +0800
+Subject: [PATCH] PCI: qcom: log host init failures
+
+Four bare `return ret` paths on the host init chain. On this board the
+PCIe link brings up the WiFi chip, and a silent failure there looks
+exactly like "the card is missing". One dev_err per step is enough to
+tell pwrctrl, phy, and cfg failures apart.
+---
+ drivers/pci/controller/dwc/pcie-qcom.c | 20 +++++++++++++++-----
+ 1 file changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+index d62cf30..2e70711 100644
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -1367,29 +1367,39 @@ static int qcom_pcie_host_init(struct dw_pcie_rp *pp)
+ 	qcom_pcie_perst_assert(pcie);
+ 
+ 	ret = pcie->cfg->ops->init(pcie);
+-	if (ret)
++	if (ret) {
++		dev_err(pci->dev, "DBY: cfg init op failed: %d\n", ret);
+ 		return ret;
++	}
+ 
+ 	ret = qcom_pcie_phy_power_on(pcie);
+-	if (ret)
++	if (ret) {
++		dev_err(pci->dev, "DBY: phy power on failed: %d\n", ret);
+ 		goto err_deinit;
++	}
+ 
+ 	if (!pci->suspended) {
+ 		ret = pci_pwrctrl_create_devices(pci->dev);
+-		if (ret)
++		if (ret) {
++			dev_err(pci->dev, "DBY: pwrctrl create failed: %d\n", ret);
+ 			goto err_disable_phy;
++		}
+ 	}
+ 
+ 	if (!pp->skip_pwrctrl_off) {
+ 		ret = pci_pwrctrl_power_on_devices(pci->dev);
+-		if (ret)
++		if (ret) {
++			dev_err(pci->dev, "DBY: pwrctrl power on failed: %d\n", ret);
+ 			goto err_pwrctrl_destroy;
++		}
+ 	}
+ 
+ 	if (pcie->cfg->ops->post_init) {
+ 		ret = pcie->cfg->ops->post_init(pcie);
+-		if (ret)
++		if (ret) {
++			dev_err(pci->dev, "DBY: post_init failed: %d\n", ret);
+ 			goto err_pwrctrl_power_off;
++		}
+ 	}
+ 
+ 	qcom_pcie_clear_aspm_l0s(pcie->pci);

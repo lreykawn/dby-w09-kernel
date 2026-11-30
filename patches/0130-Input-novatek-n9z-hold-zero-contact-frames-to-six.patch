@@ -1,0 +1,73 @@
+From 2cb1a802d1562e0ec019e8030e9d33b1c0a824e2 Mon Sep 17 00:00:00 2001
+From: lreykawn <lreykawn@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:19:15 +0800
+Subject: [PATCH] =?UTF-8?q?Input:=20novatek-n9z=20-=20=E6=95=B4=E5=B8=A7?=
+ =?UTF-8?q?=200=20=E8=A7=A6=E7=82=B9=E7=9A=84=E4=BF=9D=E6=8C=81=E5=B8=A7?=
+ =?UTF-8?q?=E6=95=B0=202=20->=206=EF=BC=8C=E5=8A=A0=E9=9D=A2=E7=A7=AF?=
+ =?UTF-8?q?=E5=88=A4=E6=8D=AE=E5=85=8D=E5=BE=97=E7=B2=98=E6=89=8B?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+用户报虚拟键盘打字时偶发「按一下出两个字符」。取原始流水看，一次按压
+中间有一整帧 0 触点的空档 25 ms（≈3 帧）：驱动先报 up、下一帧同位置又
+报 down，新 tracking id，合成器看到的是「抬起又按下」，于是一次点击变成
+两次。26 键 1 次、78 键 5 次，密度与复现率吻合。
+
+touch_hold_frames 2 -> 6（50 ms @120 Hz）。单加帧数会让真抬手粘住
+50 ms，所以保持段加一条面积判据：上一帧还有 major >= 16 的触点才算
+「信号掉了，先兜住」；最后一帧面积已经衰减到个位数的，是手指真的离开，
+立刻放行，不进保持。
+
+判掌、触点过多这类主动丢弃不走这条（见 rejected 分支），行为不变。
+---
+ drivers/input/touchscreen/novatek-n9z-afe.c | 25 +++++++++++++++++----
+ 1 file changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/input/touchscreen/novatek-n9z-afe.c b/drivers/input/touchscreen/novatek-n9z-afe.c
+index 91ec1d8..4a85a3c 100644
+--- a/drivers/input/touchscreen/novatek-n9z-afe.c
++++ b/drivers/input/touchscreen/novatek-n9z-afe.c
+@@ -332,10 +332,19 @@ MODULE_PARM_DESC(palm_lock_ms,
+  * 好几段：惯性滚动中断、长按取消、拖动断开，体感就是「手触很不跟手」。
+  *
+  * 真抬手会**连续多帧**为 0，所以把「0 触点」延迟 touch_hold_frames 帧
+- * 再释放，期间沿用上一帧的位置。2 帧 ≈ 17 ms @120 Hz，比手指物理抬起
+- * 的抖动小得多；判掌/触点过多这类**主动丢弃不走这条**（见 rejected）。
++ * 再释放，期间沿用上一帧的位置。6 帧 = 50 ms @120 Hz。
++ *
++ * 2026-11-30 按虚拟键盘打字的原始流水把它从 2 提到 6：一整帧 0 触点的
++ * 空档有 25 ms（≈3 帧）的，2 帧兜不住 → 驱动先报 up、下一帧同位置又报
++ * down（新 tracking id），合成器看到的是「抬起又按下」，于是一次点击变成
++ * 两个字符（26 键里 1 次，78 键里 5 次）。
++ *
++ * 但单纯加大帧数会让真抬手粘住 50 ms，所以下面还加了面积判据：只有
++ * 「按得好好的忽然整帧归零」才兜，最后一帧面积已经衰减到个位数的一律
++ * 立刻放行 —— 那才是手指真的离开。判掌/触点过多这类**主动丢弃不走这条**
++ * （见 rejected）。
+  */
+-static unsigned int touch_hold_frames = 2;
++static unsigned int touch_hold_frames = 6;
+ module_param(touch_hold_frames, uint, 0644);
+ MODULE_PARM_DESC(touch_hold_frames,
+ 		 "整帧 0 触点时保持上一帧位置几帧再释放（吸收信号抖动），0 关闭");
+@@ -2646,7 +2655,15 @@ void nvt_process_frame(struct nvt_data *ts)
+ 	 * 我们要的正是立刻收手。
+ 	 */
+ 	if (!count && !rejected && ts->touch_active && touch_hold_frames) {
+-		if (ts->touch_hold < touch_hold_frames) {
++		bool solid = false;
++
++		/* 最后一帧面积还像根手指，才是「信号掉了」；已经衰减到个位数
++		 * 的，是手指真的抬起来，别拖。 */
++		for (i = 0; i < NVT_MAX_TOUCH; i++)
++			if (ts->prev[i].used && ts->prev[i].major >= 16)
++				solid = true;
++
++		if (solid && ts->touch_hold < touch_hold_frames) {
+ 			ts->touch_hold++;
+ 			for (i = 0; i < NVT_MAX_TOUCH; i++) {
+ 				struct nvt_contact *pv;
+-- 
+2.53.0
+

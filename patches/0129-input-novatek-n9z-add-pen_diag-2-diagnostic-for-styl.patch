@@ -1,0 +1,59 @@
+From 1444a6be9fae50a6225d19ac2de45da0e3b048ae Mon Sep 17 00:00:00 2001
+From: reykawn <reykawn@localhost>
+Date: Mon, 23 Nov 2026 22:06:37 +0800
+Subject: [PATCH] input: novatek-n9z: add pen_diag=2 diagnostic for stylus tip
+ threshold
+
+Dump the two independent Y-line solutions (yq0/yq1) and their difference
+in units of electrode lines, plus the X peak line index and its amplitude.
+HarmonyOS libtsa's 0x5ed84 compares exactly these two peak groups with a
+tolerance of 0.5 electrode lines; this driver has always fused them by
+amplitude weight and never compared them.
+
+Off unless pen_diag=2, so it has no runtime cost for normal use.
+---
+ drivers/input/touchscreen/novatek-n9z-afe.c | 28 +++++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/drivers/input/touchscreen/novatek-n9z-afe.c b/drivers/input/touchscreen/novatek-n9z-afe.c
+index fdf2902..fa7474a 100644
+--- a/drivers/input/touchscreen/novatek-n9z-afe.c
++++ b/drivers/input/touchscreen/novatek-n9z-afe.c
+@@ -391,6 +391,34 @@ bool nvt_process_pen_frame(struct nvt_data *ts, unsigned int len)
+ 				     "pen amp=%u,%u q=%lld,%lld x=%d y=%d\n",
+ 				     amp0, amp1, xq, yq, x, y);
+ 
++	/*
++	 * pen_diag=2：把 HarmonyOS 判笔尖用的那几组量打出来，用来定门限。
++	 *
++	 * libtsa 的 5ed84 拿两组峰位互相比对，容差是 0.5 条电极线
++	 * （Q10 定点里的 0x200）；本驱动正好也有两组 Y 线通道的独立
++	 * 解算结果 yq0 / yq1，却一直按幅度加权融合成一条，从没比对过。
++	 * 悬停、轻点、压住三种状态下这个差值和 amp 的分布，是要定的东西。
++	 *
++	 * seq 取帧偏移 10 的序号，用来判断帧有没有丢；xp 是 X 窗口峰
++	 * 所在线号，接触时笔尖耦合最强，峰应该更靠中间、更稳定。
++	 */
++	if (pen_diag >= 2) {
++		s64 dy = yq0 > yq1 ? yq0 - yq1 : yq1 - yq0;
++		s64 dyl = dy >> 4;	/* Q14 -> Q10，单位是电极线 */
++		unsigned int xpk = 0;
++
++		for (i = 1; i < NVT_PEN_X_LINES; i++)
++			if (xvals[i] > xvals[xpk])
++				xpk = i;
++
++		dev_info_ratelimited(&ts->spi->dev,
++				     "pen2 seq=%u amp=%u,%u dy=%lld.%03lld xpk=%u xpk_amp=%u yq=%lld\n",
++				     get_unaligned_le16(buf + NVT_FRAME_NODE_OFFSET +
++							NVT_PEN_SYNC_LEN),
++				     amp0, amp1, dyl / 1024, dyl % 1024,
++				     xpk, xvals[xpk], yq);
++	}
++
+ 	WRITE_ONCE(pen_amp0, amp0);
+ 	WRITE_ONCE(pen_amp1, amp1);
+ 
+-- 
+2.53.0
+

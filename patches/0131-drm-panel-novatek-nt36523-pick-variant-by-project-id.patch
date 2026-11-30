@@ -1,0 +1,287 @@
+From defad475e770a6597160cd85d25d94eb7b1d0bce Mon Sep 17 00:00:00 2001
+From: lreykawn <lreykawn@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:19:21 +0800
+Subject: [PATCH] =?UTF-8?q?drm/panel:=20novatek-nt36523=20-=20DBY-W09=20?=
+ =?UTF-8?q?=E6=8C=89=20project=20id=20=E8=87=AA=E5=8A=A8=E9=80=89=E6=8B=A9?=
+ =?UTF-8?q?=E9=9D=A2=E6=9D=BF=E5=8F=98=E4=BD=93?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+DBY-W09 换过四次屏，四块的 DDIC 初始化序列互不兼容，发错一套是黑屏，
+不是花屏。此前驱动只认 290_20d 一份表，另外三块上机就没画面。
+
+四套数据全部来自设备自身的原厂运行时 DTB（/sys/firmware/fdt 里四个
+lcd_kit_debussy_*_10p9_qcom 节点，各带完整 on/off 命令表）：
+
+  110_20d   148 包 on / 5 包 off   project id W2599Z1100
+  110_a09    66 包 on / 9 包 off   project id W259AX1100
+  190_20d   173 包 on / 5 包 off   project id W2599Z1300
+  290_20d   104 包 on / 5 包 off   project id W2599Z2700
+
+四块都是 1600x2560，时序（porches、clock）完全相同，所以变体之间只差
+初始化命令、关屏命令和识别页。
+
+识别走原厂那一套：切页（三块共用 0x22 页，110_a09 是 0x0b 页）后逐个
+读 DCS 0x00-0x09，拼出 10 字符工程名与 project id 比对。先按 0x22 页读
+一轮，对不上再用 0x0b 页读一轮 —— 按页分两轮而不是每个变体各读一次，
+同一页读回来的串对所有变体都有效，多读只会让开机多花几百毫秒。
+
+识别成功后锁定，不在每次 init 时重读：resume 时 DSI 读通道未必还通，
+那时读失败会把已经认对的屏退回默认表。两轮都认不出时退到 290_20d，
+也就是实机验证过的那块，最坏结果与认识变体之前相同。
+
+刷新率切换（0x2a 页那条）只在 290_20d 上启用：其余变体的页布局不同，
+发过去轻则无效重则花屏，而它们的初始化表本身已按 60 Hz 配好。
+
+命令行可强制指定，用于自动识别猜错、屏幕黑掉时救回来：
+  dby_panel=190_20d      名字写错不影响启动，退回自动识别
+
+四套表每条载荷最长 6 字节、最大 wait 120 ms，命令结构体 data[6] 不必加宽。
+---
+ drivers/gpu/drm/panel/panel-novatek-nt36523.c | 188 ++++++++++++++++--
+ 1 file changed, 176 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-novatek-nt36523.c b/drivers/gpu/drm/panel/panel-novatek-nt36523.c
+index ed12417..340c948 100644
+--- a/drivers/gpu/drm/panel/panel-novatek-nt36523.c
++++ b/drivers/gpu/drm/panel/panel-novatek-nt36523.c
+@@ -15,6 +15,7 @@
+ #include <linux/of_graph.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/spinlock.h>
++#include <linux/string.h>
+ #include <linux/workqueue.h>
+ 
+ #include <video/mipi_display.h>
+@@ -1252,8 +1253,41 @@ struct dby_w09_cmd {
+ 	u8 data[6];
+ };
+ 
+-/* Owner-generated data; see docs/panel-data.md in dby-w09-kernel. */
+-#include "dby-w09-panel-data.h"
++/*
++ * 四套面板变体的初始化/关屏命令与识别元数据。
++ *
++ * 数据提取自设备自身的原厂运行时 DTB（四份 lcd_kit 节点），属 owner 私有
++ * 数据，不随仓库分发。为什么不是一份：同型号平板换过屏，四块屏的 DDIC
++ * 初始化序列互不兼容 —— 发错的那套就是黑屏，不是花屏。
++ *
++ * 提取与校验过程见 private/panel-variants/README.md。
++ */
++#include "dby-w09-panel-variants.h"
++
++/*
++ * 当前面板变体。单面板设备，进程级一个指针够用。
++ *
++ * 一旦识别成功就锁定，不在每次 init 时重读：唤醒/resume 时 DSI 的读通道
++ * 未必还通，那时再读失败会把已经认对的屏退回默认表 —— 那是能看见的回归。
++ */
++static const struct dby_w09_variant *dby_w09_cur =
++	&dby_w09_variants[DBY_W09_DEFAULT_VARIANT];
++static bool dby_w09_cur_known;
++
++/*
++ * 命令行强制指定：dby_panel=190_20d。
++ *
++ * 用途只有一个 —— 自动识别猜错、屏幕黑掉时，改一行启动参数就能救回来，
++ * 不必重新打包内核。名字写错不影响启动，会退回自动识别。
++ */
++static char dby_w09_forced[16];
++
++static int __init dby_w09_panel_setup(char *str)
++{
++	strscpy(dby_w09_forced, str, sizeof(dby_w09_forced));
++	return 1;
++}
++__setup("dby_panel=", dby_w09_panel_setup);
+ 
+ static int dby_w09_send(struct panel_info *pinfo,
+ 			const struct dby_w09_cmd *cmds, size_t count, u16 flags)
+@@ -1289,6 +1323,118 @@ static int dby_w09_send(struct panel_info *pinfo,
+ 	return 0;
+ }
+ 
++/* 读一个 DCS 寄存器。只读 link 0：两块 DDIC 的工程名是同一串。 */
++static int dby_w09_dcs_read(struct panel_info *pinfo, u8 reg, u8 *val)
++{
++	struct mipi_dsi_device *dsi = pinfo->dsi[0];
++	ssize_t n;
++
++	if (!dsi || !dsi->host || !dsi->host->ops || !dsi->host->ops->transfer)
++		return -EOPNOTSUPP;
++
++	n = mipi_dsi_dcs_read(dsi, reg, val, 1);
++	if (n < 0)
++		return (int)n;
++	return n == 1 ? 0 : -EIO;
++}
++
++/*
++ * 用 ref 的切页命令切过去，再把 0x00-0x09 逐个读回来拼成工程名。
++ *
++ * 命令形态照抄原厂 project-id-cmds：一条切页命令，然后 10 条 0x06 各读
++ * 1 字节。原厂每步之间留 10 ms，这里靠每条命令自己的 delay 字段还原。
++ */
++static int dby_w09_read_project_id(struct panel_info *pinfo,
++				   const struct dby_w09_variant *ref, char *out)
++{
++	struct dby_w09_cmd page = {
++		.type = ref->page_type,
++		.delay_ms = ref->page_delay_ms,
++		.len = ref->page_len,
++	};
++	int i, ret;
++
++	memcpy(page.data, ref->page_data, ref->page_len);
++
++	ret = dby_w09_send(pinfo, &page, 1, MIPI_DSI_MSG_USE_LPM);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < DBY_W09_PROJECT_ID_LEN; i++) {
++		u8 b;
++
++		ret = dby_w09_dcs_read(pinfo, i, &b);
++		if (ret)
++			return ret;
++		out[i] = b;
++		fsleep(10000);
++	}
++	out[DBY_W09_PROJECT_ID_LEN] = '\0';
++	return 0;
++}
++
++static const struct dby_w09_variant *dby_w09_by_id(const char *id)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(dby_w09_variants); i++)
++		if (!strncmp(dby_w09_variants[i].project_id, id,
++			     DBY_W09_PROJECT_ID_LEN))
++			return &dby_w09_variants[i];
++	return NULL;
++}
++
++/*
++ * 上电后认屏。
++ *
++ * 先按 0x22 页读 —— 110_20d / 190_20d / 290_20d 三块共用这一页，只有工程名
++ * 不同；对不上再用 110_a09 的 0x0b 页读一次。两轮都失败就用默认变体，
++ * 默认是实机验证过的那块，最坏结果等于认识变体之前，不会更糟。
++ *
++ * 只按「页」分两轮、而不是每个变体各读一次：同一页读回来的串对所有变体
++ * 都有效，多读几轮只会让开机多花几百毫秒。
++ */
++static const struct dby_w09_variant *dby_w09_detect(struct panel_info *pinfo)
++{
++	const struct dby_w09_variant *groups[] = {
++		&dby_w09_variants[DBY_W09_VARIANT_290_20D],	/* 0x22 页 */
++		&dby_w09_variants[DBY_W09_VARIANT_110_A09],	/* 0x0b 页 */
++	};
++	char id[DBY_W09_PROJECT_ID_LEN + 1];
++	int i, g;
++
++	if (dby_w09_forced[0]) {
++		for (i = 0; i < ARRAY_SIZE(dby_w09_variants); i++)
++			if (!strcmp(dby_w09_forced, dby_w09_variants[i].name)) {
++				dev_info(pinfo->panel.dev,
++					 "panel: 命令行指定变体 %s\n",
++					 dby_w09_variants[i].name);
++				return &dby_w09_variants[i];
++			}
++		dev_warn(pinfo->panel.dev,
++			 "panel: dby_panel=%s 不认识，改走自动识别\n",
++			 dby_w09_forced);
++	}
++
++	for (g = 0; g < ARRAY_SIZE(groups); g++) {
++		const struct dby_w09_variant *hit;
++
++		if (dby_w09_read_project_id(pinfo, groups[g], id))
++			continue;
++		hit = dby_w09_by_id(id);
++		if (hit) {
++			dev_info(pinfo->panel.dev,
++				 "panel: 识别为 %s（工程名 %s）\n",
++				 hit->name, id);
++			return hit;
++		}
++	}
++
++	dev_warn(pinfo->panel.dev, "panel: 认不出面板，用默认 %s\n",
++		 dby_w09_variants[DBY_W09_DEFAULT_VARIANT].name);
++	return &dby_w09_variants[DBY_W09_DEFAULT_VARIANT];
++}
++
+ static unsigned int dby_w09_current_refresh(struct panel_info *pinfo)
+ {
+ 	struct drm_connector_state *state;
+@@ -1343,36 +1489,54 @@ static int dby_w09_set_refresh(struct panel_info *pinfo)
+ 
+ static int dby_w09_init_sequence(struct panel_info *pinfo)
+ {
+-	size_t sleep_out;
++	const struct dby_w09_variant *var;
++	const struct dby_w09_cmd *on;
++	size_t count, sleep_out;
+ 	int ret;
+ 
++	if (!dby_w09_cur_known) {
++		dby_w09_cur = dby_w09_detect(pinfo);
++		dby_w09_cur_known = true;
++	}
++	var = dby_w09_cur;
++	on = var->on;
++	count = var->on_count;
++
++	/*
++	 * 只有验证过的变体才插入刷新率切换：那条命令走 0x2a 页，是 290_20d
++	 * 的 DDIC 路径；别的变体页布局不同，发过去轻则无效、重则花屏。
++	 * 其余变体的初始化表本身已经按 60 Hz 配好，不插也一样能亮。
++	 */
++	if (!var->refresh_switch)
++		return dby_w09_send(pinfo, on, count, MIPI_DSI_MSG_USE_LPM);
++
+ 	/*
+ 	 * Keep the pinned owner table intact, including its initial 60 Hz write.
+ 	 * Insert the selected rate immediately before sleep-out/display-on, where
+ 	 * the table is already on page 0x10; return to that page before resuming.
+ 	 * No packet index, delay, power sequencing or off-command change.
+ 	 */
+-	for (sleep_out = 0; sleep_out < ARRAY_SIZE(dby_w09_on); sleep_out++)
+-		if (dby_w09_on[sleep_out].type == MIPI_DSI_DCS_SHORT_WRITE &&
+-		    dby_w09_on[sleep_out].len == 1 &&
+-		    dby_w09_on[sleep_out].data[0] == MIPI_DCS_EXIT_SLEEP_MODE)
++	for (sleep_out = 0; sleep_out < count; sleep_out++)
++		if (on[sleep_out].type == MIPI_DSI_DCS_SHORT_WRITE &&
++		    on[sleep_out].len == 1 &&
++		    on[sleep_out].data[0] == MIPI_DCS_EXIT_SLEEP_MODE)
+ 			break;
+-	if (sleep_out == ARRAY_SIZE(dby_w09_on))
++	if (sleep_out == count)
+ 		return -EINVAL;
+ 
+-	ret = dby_w09_send(pinfo, dby_w09_on, sleep_out, MIPI_DSI_MSG_USE_LPM);
++	ret = dby_w09_send(pinfo, on, sleep_out, MIPI_DSI_MSG_USE_LPM);
+ 	if (ret)
+ 		return ret;
+ 	ret = dby_w09_set_refresh(pinfo);
+ 	if (ret)
+ 		return ret;
+-	return dby_w09_send(pinfo, dby_w09_on + sleep_out,
+-			    ARRAY_SIZE(dby_w09_on) - sleep_out, MIPI_DSI_MSG_USE_LPM);
++	return dby_w09_send(pinfo, on + sleep_out, count - sleep_out,
++			    MIPI_DSI_MSG_USE_LPM);
+ }
+ 
+ static int dby_w09_off_sequence(struct panel_info *pinfo)
+ {
+-	return dby_w09_send(pinfo, dby_w09_off, ARRAY_SIZE(dby_w09_off),
++	return dby_w09_send(pinfo, dby_w09_cur->off, dby_w09_cur->off_count,
+ 			    MIPI_DSI_MSG_USE_LPM);
+ }
+ 
+-- 
+2.53.0
+

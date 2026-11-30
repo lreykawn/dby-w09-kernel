@@ -1,0 +1,785 @@
+From 6fdab1d43d2951c4335a18659e3186472c8a0a4d Mon Sep 17 00:00:00 2001
+From: lreykawn <lreykawn@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 17:39:49 +0800
+Subject: [PATCH] standby: adopt upstream 0016-0021 (s2idle power work)
+
+Upstream pushed 0016-0021 on 2026-11-17/19, all of it about what still
+runs while the system is suspended. Applied verbatim; every one applies
+with fuzz=0 on our tree.
+
+  0016  typec: arm CC/attach/VBUS as system wake, balance on resume
+  0017  dsi 7nm: restore C-PHY DSICLK_SEL=3 across PHY reset
+  0018  panel nt36523: 12 ms post-VSN bias settle (was 2 ms)
+  0019  qcom-geni: ACTIVE_ONLY bandwidth for serdev ports too
+  0020  lpass macros: move macro/dcodec votes into runtime PM
+  0021  q6afe: store and return the LPASS vote client handle
+
+0017 and 0018 are display-path changes and both are observable as ESD /
+wrong-divider symptoms rather than hard failures, so prepare a rollback
+image before booting this.
+
+Local work (our 0101-0110 series) is untouched; file overlap is only
+lpass-tx-macro.c and q6afe.c, different hunks.
+
+Upstream: youzjuzi/dby-w09-kernel, GPL-2.0.
+---
+ drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c     | 16 ++-
+ drivers/gpu/drm/panel/panel-novatek-nt36523.c |  3 +-
+ drivers/tty/serial/qcom_geni_serial.c         | 18 ++--
+ drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c |  1 +
+ .../typec/tcpm/qcom/qcom_pmic_typec_port.c    | 97 ++++++++++++++++++-
+ .../typec/tcpm/qcom/qcom_pmic_typec_port.h    |  2 +
+ sound/soc/codecs/lpass-rx-macro.c             | 51 ++++++++--
+ sound/soc/codecs/lpass-tx-macro.c             | 52 ++++++++--
+ sound/soc/codecs/lpass-va-macro.c             | 63 +++++++++---
+ sound/soc/qcom/qdsp6/q6afe.c                  | 65 +++++++++++--
+ 10 files changed, 309 insertions(+), 59 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
+index 52c7eab..11eb934 100644
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
+@@ -702,7 +702,9 @@ static int dsi_7nm_set_usecase(struct msm_dsi_phy *phy)
+ {
+ 	struct dsi_pll_7nm *pll_7nm = to_pll_7nm(phy->vco_hw);
+ 	void __iomem *base = phy->base;
++	u32 mask = DSI_7nm_PHY_CMN_CLK_CFG1_BITCLK_SEL__MASK;
+ 	u32 data = 0x0;	/* internal PLL */
++	u32 clk_cfg1;
+ 
+ 	DBG("DSI PLL%d", pll_7nm->phy->id);
+ 
+@@ -722,9 +724,19 @@ static int dsi_7nm_set_usecase(struct msm_dsi_phy *phy)
+ 		return -EINVAL;
+ 	}
+ 
++	clk_cfg1 = DSI_7nm_PHY_CMN_CLK_CFG1_BITCLK_SEL(data);
++	/*
++	 * pll_7nm_register() configures DSICLK_SEL=3 once at probe in C-PHY
++	 * mode and registers no mux clock, but msm_dsi_host_reset_phy() clears
++	 * CMN_CLK_CFG1 on every enable and slave PHYs skip restore_pll_state().
++	 */
++	if (phy->cphy_mode) {
++		mask |= DSI_7nm_PHY_CMN_CLK_CFG1_DSICLK_SEL__MASK;
++		clk_cfg1 |= DSI_7nm_PHY_CMN_CLK_CFG1_DSICLK_SEL(3);
++	}
++
+ 	/* set PLL src */
+-	dsi_pll_cmn_clk_cfg1_update(pll_7nm, DSI_7nm_PHY_CMN_CLK_CFG1_BITCLK_SEL__MASK,
+-				    DSI_7nm_PHY_CMN_CLK_CFG1_BITCLK_SEL(data));
++	dsi_pll_cmn_clk_cfg1_update(pll_7nm, mask, clk_cfg1);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/gpu/drm/panel/panel-novatek-nt36523.c b/drivers/gpu/drm/panel/panel-novatek-nt36523.c
+index 56b855d..ed12417 100644
+--- a/drivers/gpu/drm/panel/panel-novatek-nt36523.c
++++ b/drivers/gpu/drm/panel/panel-novatek-nt36523.c
+@@ -1510,7 +1510,8 @@ static int nt36523_power_on(struct panel_info *pinfo)
+ {
+ 	struct regulator *rails[] = { pinfo->vci, pinfo->vddio, pinfo->vsp, pinfo->vsn };
+ 	const char * const names[] = { "vci", "vddio", "vsp", "vsn" };
+-	const unsigned int delay_ms[] = { 1, 2, 2, 2 };
++	/* Stock power-on waits 2 ms + 10 ms bias settle after VSN before reset. */
++	const unsigned int delay_ms[] = { 1, 2, 2, 12 };
+ 	int i, ret;
+ 
+ 	/* A failed disable retains its reference; never acquire it twice. */
+diff --git a/drivers/tty/serial/qcom_geni_serial.c b/drivers/tty/serial/qcom_geni_serial.c
+index 88f9ba0..38c297f 100644
+--- a/drivers/tty/serial/qcom_geni_serial.c
++++ b/drivers/tty/serial/qcom_geni_serial.c
+@@ -1983,14 +1983,10 @@ static int qcom_geni_serial_suspend(struct device *dev)
+ 	struct uart_port *uport = &port->uport;
+ 	struct qcom_geni_private_data *private_data = uport->private_data;
+ 
+-	/*
+-	 * This is done so we can hit the lowest possible state in suspend
+-	 * even with no_console_suspend
+-	 */
+-	if (uart_console(uport)) {
+-		geni_icc_set_tag(&port->se, QCOM_ICC_TAG_ACTIVE_ONLY);
+-		geni_icc_set_bw(&port->se);
+-	}
++	/* Serdev ports may retain runtime PM references across system sleep. */
++	geni_icc_set_tag(&port->se, QCOM_ICC_TAG_ACTIVE_ONLY);
++	geni_icc_set_bw(&port->se);
++
+ 	return uart_suspend_port(private_data->drv, uport);
+ }
+ 
+@@ -2002,10 +1998,8 @@ static int qcom_geni_serial_resume(struct device *dev)
+ 	struct qcom_geni_private_data *private_data = uport->private_data;
+ 
+ 	ret = uart_resume_port(private_data->drv, uport);
+-	if (uart_console(uport)) {
+-		geni_icc_set_tag(&port->se, QCOM_ICC_TAG_ALWAYS);
+-		geni_icc_set_bw(&port->se);
+-	}
++	geni_icc_set_tag(&port->se, QCOM_ICC_TAG_ALWAYS);
++	geni_icc_set_bw(&port->se);
+ 	return ret;
+ }
+ 
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c
+index d770e58..6090535 100644
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c
+@@ -155,6 +155,7 @@ static struct platform_driver qcom_pmic_typec_driver = {
+ 	.driver = {
+ 		.name = "qcom,pmic-typec",
+ 		.of_match_table = qcom_pmic_typec_table,
++		.pm = pm_sleep_ptr(&qcom_pmic_typec_port_pm_ops),
+ 	},
+ 	.probe = qcom_pmic_typec_probe,
+ 	.remove = qcom_pmic_typec_remove,
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+index d352343..2ebf11c 100644
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+@@ -10,6 +10,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_wakeup.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/slab.h>
+@@ -171,6 +172,7 @@ struct pmic_typec_port {
+ 	u32				base;
+ 	unsigned int			nr_irqs;
+ 	struct pmic_typec_port_irq_data	*irq_data;
++	unsigned long			wake_irqs;
+ 
+ 	struct regulator		*vdd_vbus;
+ 	bool				vbus_enabled;
+@@ -700,6 +702,99 @@ static void qcom_pmic_typec_port_stop(struct pmic_typec *tcpm)
+ 	disable_delayed_work_sync(&pmic_typec_port->cc_debounce_dwork);
+ }
+ 
++static int qcom_pmic_typec_port_clear_wake(struct pmic_typec_port *port)
++{
++	int i, ret, error = 0;
++
++	for (i = port->nr_irqs - 1; i >= 0; i--) {
++		if (!(port->wake_irqs & BIT(i)))
++			continue;
++
++		ret = disable_irq_wake(port->irq_data[i].irq);
++		if (ret) {
++			dev_err(port->dev, "Failed to disable IRQ %d wake: %d\n",
++				port->irq_data[i].irq, ret);
++			if (!error)
++				error = ret;
++		} else {
++			port->wake_irqs &= ~BIT(i);
++		}
++	}
++
++	return error;
++}
++
++static int qcom_pmic_typec_port_suspend(struct device *dev)
++{
++	struct pmic_typec *tcpm = dev_get_drvdata(dev);
++	struct pmic_typec_port *port = tcpm->pmic_typec_port;
++	struct pmic_typec_port_irq_data *irq_data;
++	unsigned int i;
++	int ret;
++
++	if (!device_may_wakeup(dev))
++		return 0;
++
++	for (i = 0; i < port->nr_irqs; i++) {
++		irq_data = &port->irq_data[i];
++		if (irq_data->virq != PMIC_TYPEC_CC_STATE_IRQ &&
++		    irq_data->virq != PMIC_TYPEC_VBUS_IRQ &&
++		    irq_data->virq != PMIC_TYPEC_ATTACH_DETACH_IRQ)
++			continue;
++		if (port->wake_irqs & BIT(i))
++			continue;
++
++		ret = enable_irq_wake(irq_data->irq);
++		if (ret) {
++			dev_err(dev, "Failed to enable IRQ %d wake: %d\n",
++				irq_data->irq, ret);
++			qcom_pmic_typec_port_clear_wake(port);
++			return ret;
++		}
++		port->wake_irqs |= BIT(i);
++	}
++
++	return 0;
++}
++
++static int qcom_pmic_typec_port_resume(struct device *dev)
++{
++	struct pmic_typec *tcpm = dev_get_drvdata(dev);
++	struct pmic_typec_port *port = tcpm->pmic_typec_port;
++
++	/* Balance armed IRQs even if wakeup policy changed during the cycle. */
++	if (!device_may_wakeup(dev) && !port->wake_irqs)
++		return 0;
++
++	return qcom_pmic_typec_port_clear_wake(port);
++}
++
++DEFINE_SIMPLE_DEV_PM_OPS(qcom_pmic_typec_port_pm_ops,
++			qcom_pmic_typec_port_suspend,
++			qcom_pmic_typec_port_resume);
++
++static void qcom_pmic_typec_port_wakeup_cleanup(void *data)
++{
++	struct pmic_typec_port *port = data;
++
++	qcom_pmic_typec_port_clear_wake(port);
++	device_init_wakeup(port->dev, false);
++}
++
++static int qcom_pmic_typec_port_init_wakeup(struct pmic_typec_port *port)
++{
++	int ret;
++
++	ret = device_init_wakeup(port->dev, true);
++	if (ret) {
++		device_init_wakeup(port->dev, false);
++		return ret;
++	}
++
++	return devm_add_action_or_reset(port->dev,
++					qcom_pmic_typec_port_wakeup_cleanup, port);
++}
++
+ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
+ 			       struct pmic_typec *tcpm,
+ 			       const struct pmic_typec_port_resources *res,
+@@ -781,7 +876,7 @@ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
+ 	tcpm->port_start = qcom_pmic_typec_port_start;
+ 	tcpm->port_stop = qcom_pmic_typec_port_stop;
+ 
+-	return 0;
++	return qcom_pmic_typec_port_init_wakeup(pmic_typec_port);
+ }
+ 
+ const struct pmic_typec_port_resources pm8150b_port_res = {
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.h b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.h
+index 2ca83a4..3543de4 100644
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.h
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.h
+@@ -7,6 +7,7 @@
+ #define __QCOM_PMIC_TYPEC_PORT_H__
+ 
+ #include <linux/platform_device.h>
++#include <linux/pm.h>
+ #include <linux/usb/tcpm.h>
+ 
+ /* Resources */
+@@ -25,6 +26,7 @@ struct pmic_typec_port_resources {
+ /* API */
+ 
+ extern const struct pmic_typec_port_resources pm8150b_port_res;
++extern const struct dev_pm_ops qcom_pmic_typec_port_pm_ops;
+ 
+ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
+ 			       struct pmic_typec *tcpm,
+diff --git a/sound/soc/codecs/lpass-rx-macro.c b/sound/soc/codecs/lpass-rx-macro.c
+index 6233aa9..dde7847 100644
+--- a/sound/soc/codecs/lpass-rx-macro.c
++++ b/sound/soc/codecs/lpass-rx-macro.c
+@@ -3908,16 +3908,26 @@ static int rx_macro_probe(struct platform_device *pdev)
+ 	pm_runtime_set_autosuspend_delay(dev, 3000);
+ 	pm_runtime_use_autosuspend(dev);
+ 	pm_runtime_mark_last_busy(dev);
+-	pm_runtime_set_active(dev);
++	ret = pm_runtime_set_active(dev);
++	if (ret)
++		goto err_clkout;
++	pm_runtime_get_noresume(dev);
+ 	pm_runtime_enable(dev);
+ 
+ 	ret = rx_macro_register_mclk_output(rx);
+ 	if (ret)
+-		goto err_clkout;
++		goto err_pm;
+ 
++	pm_runtime_put_autosuspend(dev);
+ 	return 0;
+ 
++err_pm:
++	pm_runtime_disable(dev);
++	pm_runtime_put_noidle(dev);
++	pm_runtime_set_suspended(dev);
+ err_clkout:
++	regcache_cache_only(rx->regmap, true);
++	regcache_mark_dirty(rx->regmap);
+ 	clk_disable_unprepare(rx->fsgen);
+ err_fsgen:
+ 	clk_disable_unprepare(rx->npl);
+@@ -3931,15 +3941,16 @@ static int rx_macro_probe(struct platform_device *pdev)
+ 	return ret;
+ }
+ 
++static int rx_macro_runtime_suspend(struct device *dev);
++
+ static void rx_macro_remove(struct platform_device *pdev)
+ {
+-	struct rx_macro *rx = dev_get_drvdata(&pdev->dev);
++	struct device *dev = &pdev->dev;
+ 
+-	clk_disable_unprepare(rx->mclk);
+-	clk_disable_unprepare(rx->npl);
+-	clk_disable_unprepare(rx->fsgen);
+-	clk_disable_unprepare(rx->macro);
+-	clk_disable_unprepare(rx->dcodec);
++	pm_runtime_disable(dev);
++	if (!pm_runtime_status_suspended(dev))
++		rx_macro_runtime_suspend(dev);
++	pm_runtime_set_suspended(dev);
+ }
+ 
+ static const struct of_device_id rx_macro_dt_match[] = {
+@@ -3976,6 +3987,8 @@ static int rx_macro_runtime_suspend(struct device *dev)
+ 	clk_disable_unprepare(rx->fsgen);
+ 	clk_disable_unprepare(rx->npl);
+ 	clk_disable_unprepare(rx->mclk);
++	clk_disable_unprepare(rx->dcodec);
++	clk_disable_unprepare(rx->macro);
+ 
+ 	return 0;
+ }
+@@ -3985,10 +3998,18 @@ static int rx_macro_runtime_resume(struct device *dev)
+ 	struct rx_macro *rx = dev_get_drvdata(dev);
+ 	int ret;
+ 
++	ret = clk_prepare_enable(rx->macro);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare_enable(rx->dcodec);
++	if (ret)
++		goto err_dcodec;
++
+ 	ret = clk_prepare_enable(rx->mclk);
+ 	if (ret) {
+ 		dev_err(dev, "unable to prepare mclk\n");
+-		return ret;
++		goto err_mclk;
+ 	}
+ 
+ 	ret = clk_prepare_enable(rx->npl);
+@@ -4003,13 +4024,23 @@ static int rx_macro_runtime_resume(struct device *dev)
+ 		goto err_fsgen;
+ 	}
+ 	regcache_cache_only(rx->regmap, false);
+-	regcache_sync(rx->regmap);
++	ret = regcache_sync(rx->regmap);
++	if (ret)
++		goto err_sync;
+ 
+ 	return 0;
++err_sync:
++	regcache_cache_only(rx->regmap, true);
++	regcache_mark_dirty(rx->regmap);
++	clk_disable_unprepare(rx->fsgen);
+ err_fsgen:
+ 	clk_disable_unprepare(rx->npl);
+ err_npl:
+ 	clk_disable_unprepare(rx->mclk);
++err_mclk:
++	clk_disable_unprepare(rx->dcodec);
++err_dcodec:
++	clk_disable_unprepare(rx->macro);
+ 
+ 	return ret;
+ }
+diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro.c
+index 281f63a..c1b7398 100644
+--- a/sound/soc/codecs/lpass-tx-macro.c
++++ b/sound/soc/codecs/lpass-tx-macro.c
+@@ -2470,16 +2470,26 @@ static int tx_macro_probe(struct platform_device *pdev)
+ 	pm_runtime_set_autosuspend_delay(dev, 3000);
+ 	pm_runtime_use_autosuspend(dev);
+ 	pm_runtime_mark_last_busy(dev);
+-	pm_runtime_set_active(dev);
++	ret = pm_runtime_set_active(dev);
++	if (ret)
++		goto err_clkout;
++	pm_runtime_get_noresume(dev);
+ 	pm_runtime_enable(dev);
+ 
+ 	ret = tx_macro_register_mclk_output(tx);
+ 	if (ret)
+-		goto err_clkout;
++		goto err_pm;
+ 
++	pm_runtime_put_autosuspend(dev);
+ 	return 0;
+ 
++err_pm:
++	pm_runtime_disable(dev);
++	pm_runtime_put_noidle(dev);
++	pm_runtime_set_suspended(dev);
+ err_clkout:
++	regcache_cache_only(tx->regmap, true);
++	regcache_mark_dirty(tx->regmap);
+ 	clk_disable_unprepare(tx->fsgen);
+ err_fsgen:
+ 	clk_disable_unprepare(tx->npl);
+@@ -2495,15 +2505,17 @@ static int tx_macro_probe(struct platform_device *pdev)
+ 	return ret;
+ }
+ 
++static int tx_macro_runtime_suspend(struct device *dev);
++
+ static void tx_macro_remove(struct platform_device *pdev)
+ {
+-	struct tx_macro *tx = dev_get_drvdata(&pdev->dev);
++	struct device *dev = &pdev->dev;
++	struct tx_macro *tx = dev_get_drvdata(dev);
+ 
+-	clk_disable_unprepare(tx->macro);
+-	clk_disable_unprepare(tx->dcodec);
+-	clk_disable_unprepare(tx->mclk);
+-	clk_disable_unprepare(tx->npl);
+-	clk_disable_unprepare(tx->fsgen);
++	pm_runtime_disable(dev);
++	if (!pm_runtime_status_suspended(dev))
++		tx_macro_runtime_suspend(dev);
++	pm_runtime_set_suspended(dev);
+ 
+ 	lpass_macro_pds_exit(tx->pds);
+ }
+@@ -2518,6 +2530,8 @@ static int tx_macro_runtime_suspend(struct device *dev)
+ 	clk_disable_unprepare(tx->fsgen);
+ 	clk_disable_unprepare(tx->npl);
+ 	clk_disable_unprepare(tx->mclk);
++	clk_disable_unprepare(tx->dcodec);
++	clk_disable_unprepare(tx->macro);
+ 
+ 	return 0;
+ }
+@@ -2527,10 +2541,18 @@ static int tx_macro_runtime_resume(struct device *dev)
+ 	struct tx_macro *tx = dev_get_drvdata(dev);
+ 	int ret;
+ 
++	ret = clk_prepare_enable(tx->macro);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare_enable(tx->dcodec);
++	if (ret)
++		goto err_dcodec;
++
+ 	ret = clk_prepare_enable(tx->mclk);
+ 	if (ret) {
+ 		dev_err(dev, "unable to prepare mclk\n");
+-		return ret;
++		goto err_mclk;
+ 	}
+ 
+ 	ret = clk_prepare_enable(tx->npl);
+@@ -2546,13 +2568,23 @@ static int tx_macro_runtime_resume(struct device *dev)
+ 	}
+ 
+ 	regcache_cache_only(tx->regmap, false);
+-	regcache_sync(tx->regmap);
++	ret = regcache_sync(tx->regmap);
++	if (ret)
++		goto err_sync;
+ 
+ 	return 0;
++err_sync:
++	regcache_cache_only(tx->regmap, true);
++	regcache_mark_dirty(tx->regmap);
++	clk_disable_unprepare(tx->fsgen);
+ err_fsgen:
+ 	clk_disable_unprepare(tx->npl);
+ err_npl:
+ 	clk_disable_unprepare(tx->mclk);
++err_mclk:
++	clk_disable_unprepare(tx->dcodec);
++err_dcodec:
++	clk_disable_unprepare(tx->macro);
+ 
+ 	return ret;
+ }
+diff --git a/sound/soc/codecs/lpass-va-macro.c b/sound/soc/codecs/lpass-va-macro.c
+index 58a5798..b5a1680 100644
+--- a/sound/soc/codecs/lpass-va-macro.c
++++ b/sound/soc/codecs/lpass-va-macro.c
+@@ -1669,22 +1669,32 @@ static int va_macro_probe(struct platform_device *pdev)
+ 	pm_runtime_set_autosuspend_delay(dev, 3000);
+ 	pm_runtime_use_autosuspend(dev);
+ 	pm_runtime_mark_last_busy(dev);
+-	pm_runtime_set_active(dev);
++	ret = pm_runtime_set_active(dev);
++	if (ret)
++		goto err_clkout;
++	pm_runtime_get_noresume(dev);
+ 	pm_runtime_enable(dev);
+ 
+ 	ret = va_macro_register_fsgen_output(va);
+ 	if (ret)
+-		goto err_clkout;
++		goto err_pm;
+ 
+ 	va->fsgen = devm_clk_hw_get_clk(dev, &va->hw, "fsgen");
+ 	if (IS_ERR(va->fsgen)) {
+ 		ret = PTR_ERR(va->fsgen);
+-		goto err_clkout;
++		goto err_pm;
+ 	}
+ 
++	pm_runtime_put_autosuspend(dev);
+ 	return 0;
+ 
++err_pm:
++	pm_runtime_disable(dev);
++	pm_runtime_put_noidle(dev);
++	pm_runtime_set_suspended(dev);
+ err_clkout:
++	regcache_cache_only(va->regmap, true);
++	regcache_mark_dirty(va->regmap);
+ 	if (va->has_npl_clk)
+ 		clk_disable_unprepare(va->npl);
+ err_npl:
+@@ -1699,16 +1709,17 @@ static int va_macro_probe(struct platform_device *pdev)
+ 	return ret;
+ }
+ 
++static int va_macro_runtime_suspend(struct device *dev);
++
+ static void va_macro_remove(struct platform_device *pdev)
+ {
+-	struct va_macro *va = dev_get_drvdata(&pdev->dev);
+-
+-	if (va->has_npl_clk)
+-		clk_disable_unprepare(va->npl);
++	struct device *dev = &pdev->dev;
++	struct va_macro *va = dev_get_drvdata(dev);
+ 
+-	clk_disable_unprepare(va->mclk);
+-	clk_disable_unprepare(va->dcodec);
+-	clk_disable_unprepare(va->macro);
++	pm_runtime_disable(dev);
++	if (!pm_runtime_status_suspended(dev))
++		va_macro_runtime_suspend(dev);
++	pm_runtime_set_suspended(dev);
+ 
+ 	lpass_macro_pds_exit(va->pds);
+ }
+@@ -1724,6 +1735,8 @@ static int va_macro_runtime_suspend(struct device *dev)
+ 		clk_disable_unprepare(va->npl);
+ 
+ 	clk_disable_unprepare(va->mclk);
++	clk_disable_unprepare(va->dcodec);
++	clk_disable_unprepare(va->macro);
+ 
+ 	return 0;
+ }
+@@ -1733,25 +1746,47 @@ static int va_macro_runtime_resume(struct device *dev)
+ 	struct va_macro *va = dev_get_drvdata(dev);
+ 	int ret;
+ 
++	ret = clk_prepare_enable(va->macro);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare_enable(va->dcodec);
++	if (ret)
++		goto err_dcodec;
++
+ 	ret = clk_prepare_enable(va->mclk);
+ 	if (ret) {
+ 		dev_err(va->dev, "unable to prepare mclk\n");
+-		return ret;
++		goto err_mclk;
+ 	}
+ 
+ 	if (va->has_npl_clk) {
+ 		ret = clk_prepare_enable(va->npl);
+ 		if (ret) {
+-			clk_disable_unprepare(va->mclk);
+ 			dev_err(va->dev, "unable to prepare npl\n");
+-			return ret;
++			goto err_npl;
+ 		}
+ 	}
+ 
+ 	regcache_cache_only(va->regmap, false);
+-	regcache_sync(va->regmap);
++	ret = regcache_sync(va->regmap);
++	if (ret)
++		goto err_sync;
+ 
+ 	return 0;
++
++err_sync:
++	regcache_cache_only(va->regmap, true);
++	regcache_mark_dirty(va->regmap);
++	if (va->has_npl_clk)
++		clk_disable_unprepare(va->npl);
++err_npl:
++	clk_disable_unprepare(va->mclk);
++err_mclk:
++	clk_disable_unprepare(va->dcodec);
++err_dcodec:
++	clk_disable_unprepare(va->macro);
++	return ret;
+ }
+ 
+ 
+diff --git a/sound/soc/qcom/qdsp6/q6afe.c b/sound/soc/qcom/qdsp6/q6afe.c
+index 98caad0..00012d8 100644
+--- a/sound/soc/qcom/qdsp6/q6afe.c
++++ b/sound/soc/qcom/qdsp6/q6afe.c
+@@ -379,6 +379,7 @@ struct q6afe {
+ 	struct q6core_svc_api_info ainfo;
+ 	struct mutex lock;
+ 	struct aprv2_ibasic_rsp_result_t result;
++	u32 client_handle;
+ 	wait_queue_head_t wait;
+ 	struct list_head port_list;
+ 	spinlock_t port_list_lock;
+@@ -967,6 +968,7 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
+ 	struct q6afe *afe = dev_get_drvdata(&adev->dev);
+ 	const struct aprv2_ibasic_rsp_result_t *res;
+ 	const struct apr_hdr *hdr = &data->hdr;
++	const u32 *payload = data->payload;
+ 	struct q6afe_port *port;
+ 
+ 	if (!data->payload_size)
+@@ -975,11 +977,21 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
+ 	res = data->payload;
+ 	switch (hdr->opcode) {
+ 	case APR_BASIC_RSP_RESULT: {
++		if (data->payload_size < sizeof(*res))
++			return 0;
++
+ 		if (res->status) {
+ 			dev_err(afe->dev, "cmd = 0x%x returned error = 0x%x\n",
+ 				res->opcode, res->status);
+ 		}
+ 		switch (res->opcode) {
++		case AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
++		case AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST:
++			afe->result.status = res->status;
++			/* Publish status before the waiter observes completion. */
++			smp_store_release(&afe->result.opcode, res->opcode);
++			wake_up(&afe->wait);
++			break;
+ 		case AFE_PORT_CMD_SET_PARAM_V2:
+ 		case AFE_PORT_CMD_DEVICE_STOP:
+ 		case AFE_PORT_CMD_DEVICE_START:
+@@ -1001,8 +1013,13 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
+ 	}
+ 		break;
+ 	case AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
+-		afe->result.opcode = hdr->opcode;
+-		afe->result.status = res->status;
++		if (data->payload_size < sizeof(u32))
++			return 0;
++
++		afe->client_handle = payload[0];
++		afe->result.status = 0;
++		/* Publish the handle and status together with completion. */
++		smp_store_release(&afe->result.opcode, hdr->opcode);
+ 		wake_up(&afe->wait);
+ 		break;
+ 	default:
+@@ -1028,14 +1045,15 @@ int q6afe_get_port_id(int index)
+ }
+ EXPORT_SYMBOL_GPL(q6afe_get_port_id);
+ 
+-static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
++/* Caller holds afe->lock through response consumption. */
++static int __afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
+ 			    struct q6afe_port *port, uint32_t rsp_opcode)
+ {
+ 	wait_queue_head_t *wait;
+ 	struct aprv2_ibasic_rsp_result_t *result;
+ 	int ret;
+ 
+-	mutex_lock(&afe->lock);
++	lockdep_assert_held(&afe->lock);
+ 	if (port) {
+ 		wait = &port->wait;
+ 		result = &port->result;
+@@ -1054,7 +1072,11 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
+ 		goto err;
+ 	}
+ 
+-	ret = wait_event_timeout(*wait, (result->opcode == rsp_opcode),
++	/* Pair with the vote callbacks before consuming status or handle. */
++	ret = wait_event_timeout(*wait,
++				 smp_load_acquire(&result->opcode) == rsp_opcode ||
++				 (smp_load_acquire(&result->opcode) == pkt->hdr.opcode &&
++				  result->status),
+ 				 msecs_to_jiffies(TIMEOUT_MS));
+ 	if (!ret) {
+ 		ret = -ETIMEDOUT;
+@@ -1067,8 +1089,17 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
+ 	}
+ 
+ err:
+-	mutex_unlock(&afe->lock);
++	return ret;
++}
++
++static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
++			  struct q6afe_port *port, uint32_t rsp_opcode)
++{
++	int ret;
+ 
++	mutex_lock(&afe->lock);
++	ret = __afe_apr_send_pkt(afe, pkt, port, rsp_opcode);
++	mutex_unlock(&afe->lock);
+ 	return ret;
+ }
+ 
+@@ -1859,6 +1890,11 @@ int q6afe_unvote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
+ 	int ret = 0;
+ 	int pkt_size = APR_HDR_SIZE + sizeof(*vote_cfg);
+ 
++	if (!client_handle) {
++		dev_dbg_once(afe->dev, "Skipping unvote without a client handle\n");
++		return 0;
++	}
++
+ 	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
+ 	if (!p)
+ 		return -ENOMEM;
+@@ -1877,7 +1913,8 @@ int q6afe_unvote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
+ 	vote_cfg->hw_block_id = hw_block_id;
+ 	vote_cfg->client_handle = client_handle;
+ 
+-	ret = apr_send_pkt(afe->apr, pkt);
++	ret = afe_apr_send_pkt(afe, pkt, NULL,
++			       AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST);
+ 	if (ret < 0)
+ 		dev_err(afe->dev, "AFE failed to unvote (%d)\n", hw_block_id);
+ 
+@@ -1913,8 +1950,18 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
+ 	strscpy(vote_cfg->client_name, client_name,
+ 			sizeof(vote_cfg->client_name));
+ 
+-	ret = afe_apr_send_pkt(afe, pkt, NULL,
+-			       AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST);
++	/* Keep the response handle private until it is copied to this caller. */
++	mutex_lock(&afe->lock);
++	afe->client_handle = 0;
++	ret = __afe_apr_send_pkt(afe, pkt, NULL,
++				AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST);
++	if (!ret) {
++		if (afe->client_handle)
++			*client_handle = afe->client_handle;
++		else
++			ret = -EINVAL;
++	}
++	mutex_unlock(&afe->lock);
+ 	if (ret)
+ 		dev_err(afe->dev, "AFE failed to vote (%d)\n", hw_block_id);
+ 
+-- 
+2.53.0
+

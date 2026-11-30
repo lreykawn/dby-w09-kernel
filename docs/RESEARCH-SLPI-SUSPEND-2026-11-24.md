@@ -180,7 +180,7 @@ DSI-1 crtc=crtc-0 active=1   backlight=838   Output: DSI-1 enabled
 2. **`power-profiles-daemon` 是我们自己的二进制**：
    `/etc/systemd/system/power-profiles-daemon.service.d/` 把 ExecStart 换成了
    `/usr/local/libexec/loa/power-profiles-daemon`（带 qcom CPU/GPU 驱动的那份）。
-   所以我上一轮查 Ubuntu 原包「找不到 qcom 代码」是查错了对象 —— 但
+   所以在 Ubuntu 原包里找 qcom 代码，对象就找错了 —— 但
    `balanced ≡ performance`、`power-saver = 58%` 的实测数值不受影响。
 3. **`/var/log/dby-suspend/` 是空的** —— 本次 boot 之前从没走过 `matepad-suspend`，
    所有历史休眠都是直接 `echo mem` 或用别的方式。这意味着休眠后自愈那套逻辑

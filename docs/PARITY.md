@@ -616,7 +616,7 @@ ACTIVE_LOW 反转 → 物理高 → 芯片待机。I2C 照样 ACK、ctrl 照样�
    分母小得离谱。实测粗扫第一格 `lens=0` 得 0.005322，AGC 收敛后同一格只剩 0.001435
    （差 3.7 倍），把真峰完全盖住 → 旧版永远对到最暗那端。修法是等亮度连续稳定（±6%）
    满 18 帧才开始扫。
-2. **翻转归属搞反**（见 4.3）。
+2. **翻转归属方向相反**（见 4.3）。
 
 ### 4.6 开机 probe 时序：hi846 抢跑
 
@@ -1527,8 +1527,8 @@ F2FS-fs (sda40): accepting legacy large_nat_bitmap layout (chksum @ 4092)
 F2FS-fs (sda40): invalid journal entries nats 349 sits 58
 ```
 
-这条我一度判错成"厂商按 16 KB 页排 journal，位置整体错位"。**那个结论是错的**，
-被我自己的三个实测否掉：
+这条一度判成"厂商按 16 KB 页排 journal，位置整体错位"。**该结论不成立**，
+三个实测都否掉了它：
 
 | 实测 | 结果 | 含义 |
 |:--|:--|:--|
@@ -1588,10 +1588,10 @@ static bool dby_vendor_ckpt_layout(struct f2fs_sb_info *sbi)
 > 真因是**这棵树的 `MAX_ACTIVE_LOGS=16`、NODE/DATA 各 8**，`ckpt_flags` 因此落在
 > +132 而不是 +72。结构偏移算错，会把一切结论带偏。
 
-### 10.4 鸿蒙 `/data` **是加密的**（这条推翻了我上一轮的"没加密"）
+### 10.4 鸿蒙 `/data` **是加密的**（此前按未加密推断，已推翻）
 
 上一版这里写着"`/data` 压根没加密，之前的 FBE 推断是错的"。**那个结论也是错的**，
-而且错得有点丢人：我只查了 `/data` 根目录（`ino=3`，确实没有 `FS_ENCRYPT_FL`）
+起因是只查了 `/data` 根目录（`ino=3`，确实没有 `FS_ENCRYPT_FL`）
 和 `/data/media`（`ino=225`，`i_flags=0x1000` 是 `FS_INDEX_FL` 不是加密位），
 就下了全局结论。真正装用户文件的是 **`/data/media/0`**，它压根没查。
 
@@ -1620,7 +1620,7 @@ $ ls /mnt/harmony/media/0 | head -3
 | `log` | `audiofwklog` `bbox` `bt` —— 明文 |
 
 结论：**鸿蒙的 /data 是 FBE（文件级加密），只有少数系统目录是明文**。
-`superblock features = encrypt` 那句其实是真话，我上一轮把它解释错了。
+`superblock features = encrypt` 那句其实是真话，上一轮对它的解释有误。
 
 **能不能解**：不能，至少不靠"取消锁屏密码"。
 
@@ -1631,7 +1631,7 @@ $ ls /mnt/harmony/media/0 | head -3
 - 真想变明文只有 `format data`（数据全丢）。
 
 **所以用户文件（照片、文档）怎么拿出来**：回鸿蒙用 **MTP 拷**或 `adb pull`，
-或者鸿蒙里 `tar` 到 U 盘。这条不丢人——`/mnt/harmony` 里能读的部分是系统侧，
+或者鸿蒙里 `tar` 到 U 盘。这一条不算错——`/mnt/harmony` 里能读的部分是系统侧，
 用户数据本来就不该指望绕过 FBE。
 
 ### 10.5 给用户的入口

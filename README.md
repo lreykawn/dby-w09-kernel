@@ -129,7 +129,7 @@ make O=../build -j"$(nproc)" Image dtbs
 该设备没有 `/lib/modules`，所有驱动必须编入 `Image`。设为 `=m` 的驱动不会出现在设备上，依赖它的 consumer 会持续返回 `-EPROBE_DEFER`，日志为 `deferred probe pending (reason unknown)`。`dby-config-fix.sh` 用于收敛这一问题。
 
 > [!WARNING]
-> `.gitignore` 排除了 `*.img`、`*.dtb`、`*.ko`、`dby-w09-panel-data.h`、`*-memory*.dtsi`。这些文件不应加入版本控制：面板数据来自他人设备的实测结果，内存布局在设备现场生成，厂商固件没有再分发许可。
+> `.gitignore` 排除了 `*.img`、`*.dtb`、`*.ko`、`dby-w09-panel-data.h`、`*-memory*.dtsi`。`*.dtb` 与 `*.ko` 是构建产物；`*.img` 含厂商固件，无再分发许可；后两者按单台设备生成，换设备需重测。
 
 ## 不支持的功能
 
@@ -170,7 +170,7 @@ make O=../build -j"$(nproc)" Image dtbs
 |:--|:--|:--|
 | `0001`–`0015` | [youzjuzi/dby-w09-kernel](https://github.com/youzjuzi/dby-w09-kernel) | 逐字节原样保留，未做任何修改 |
 | `0108` 固件版本阈值、`0106` 两个 AFE 参数 | svesnav/linux-dby-w09 与厂商下游内核 | 按 7.2.10 API 重写，未拷贝代码 |
-| 板级 dts | 主线 SM8250 / PM8150 include 图 + 本项目板级部分 | 不随本仓库分发 |
+| 板级 dts | 主线 SM8250 / PM8150 include 图 + 本项目板级部分 | 在 `dby-w09-port`，本仓不复制 |
 
 `0101`–`0127` 为本项目原创。完整致谢名单见 [`ACKNOWLEDGEMENTS.md`](ACKNOWLEDGEMENTS.md)。
 

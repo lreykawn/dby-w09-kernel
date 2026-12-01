@@ -1642,7 +1642,7 @@ $ ls /mnt/harmony/media/0 | head -3
 | `dby-data`（`/usr/local/sbin/`） | `status` / `ro` / `off` / `backup` |
 | `dby-data backup` | 把 checkpoint 段（block 512 起 2 MiB）备份到 `/var/backups/harmony/` |
 | `dby-data rw` | **不支持**，打印原因后退出 1；内核那层也会拒 |
-| 设备路径 | `/dev/disk/by-uuid/c2162c07-f2bd-4fad-8327-7690c05d3442` |
+| 设备路径 | `/dev/disk/by-uuid/<uuid>` |
 
 **为什么不用 `.mount` 单元**：`.mount` 的 `What=` 是 `by-uuid` 路径时，systemd 会给
 `dev-disk-by-uuid-*.device` 加**隐式 Requires**。内部 UFS 由 SCSI 异步探测，

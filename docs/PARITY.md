@@ -15,8 +15,7 @@
 **判定原则**：一切结论必须在跑着的机器上取证（`dmesg` / `sysfs` / `debugfs` / 实测波形），
 不接受「读代码猜」「上游说了所以应该是」。
 
-**本文档的写法**：每个功能只保留**唯一现行结论**。历史上被推翻的判断不删，但统一折叠进
-[附录 A](#附录-a已推翻的错误结论防重犯清单)，正文不再复述走弯路的过程。
+**本文档的写法**：每个功能只保留**唯一现行结论**，正文不复述走弯路的过程。
 
 ## 目录
 
@@ -36,7 +35,6 @@
 | [十一](#十一交付层dist) | 三条安装路径 · 固件提取 · 目录结构 · 自检 |
 | [十二](#十二构建与部署) | 内核/DTS/FIT · 同源铁律 · 打包坑 |
 | [十三](#十三还没做的和为什么不做) | 没做的，以及卡在哪 |
-| [附录 A](#附录-a已推翻的错误结论防重犯清单) | 30 条已推翻的错误结论 |
 | [附录 B](#附录-b上游项目索引) | 上游仓库与补丁集铁律 |
 
 ---
@@ -351,7 +349,7 @@ AMIC1/3/4/5 → MIC BIASn → wcd938x ADC1~4 → SoundWire swr2
 ```
 
 原厂录音时 `ADC1-4_MIXER` 全 On、`DMIC1-8_MIXER` 全 Off、`TX DMIC MUX0..7` 全 ZERO。
-**别再去调 VA / DMIC。**（历史上在 DMIC 上折腾了很久，见附录 A。）
+**`VA` / `DMIC` 方向已排除**：原厂不吃这两条路。
 
 **wcd938x 的 AMIC 与 ADC 不是一一对应**：
 
@@ -830,8 +828,8 @@ SLA1073SC → matepad-sensord（AmbientLightColorTemperature）
   → CRTC 的 GAMMA_LUT（硬件查表，位于扫描输出后级）
 ```
 
-gamma LUT 与合成完全解耦：不累加、不占 GPU、不受 damage 与旋转影响 —— 这就是前两条路
-（自编 `paintScreen` 效果、外部写 CRTC gamma）走不通的根治办法，详见附录 A。
+gamma LUT 与合成完全解耦：不累加、不占 GPU、不受 damage 与旋转影响。自编 `paintScreen`
+效果与外部写 CRTC gamma 两条路都不成立，正确落点是 CRTC 的 `GAMMA_LUT`。
 
 `matepad-cctd` 行为：订阅 `PropertiesChanged`，2 s 一次重试直到读到首个样本（它常比 sensord
 先起），之后每 700 ms 按剩余距离 45% 逼近，死区 60 K，每分钟兜底重发一次。KWin 名字消失/
@@ -1959,44 +1957,6 @@ cpp -nostdinc -I ~/src/private/dtbbuild-rtc -I <kernel>/include ... | dtc -O dtb
 | L2 配置快照 | 未做 | `/etc`、`/usr/local` 变更前快照 |
 
 ---
-
-## 附录 A：已推翻的错误结论（防重犯清单）
-
-这些判断**都曾经被写进文档并当成结论**，后来被实测推翻。列在这里是为了下次不要重走。
-
-| # | 错误结论 | 现行结论 | 怎么被推翻的 |
-|:--|:--|:--|:--|
-| 1 | USB3 崩溃是「QMP PHY 未 probe 被 NULL 解引用」 | **dwc3 reg 窗口 0xcd00 < `DWC3_LLUCTL` 0xd024** | 从鸿蒙 adb 抠 Oops 的 pc/寄存器/机器码 + `addr2line` |
-| 2 | 「降 high-speed 就好了」= 找到原因 | 那只绕开了崩溃代码路径（三条件之一） | 同上 |
-| 3 | dwc3 冷启动慢是「deferred 队列没人踢」 | 主因是 **PHY 是模块 + `/lib/modules` 22 s 才可见** | 拆环后仍 26 s，才去查配置 |
-| 4 | 真因是「fw_devlink 环」 | 环是真的，但**不是瓶颈** | `PHY_QCOM_QMP_COMBO=y` 后 1.98 s |
-| 5 | 鸿蒙 `/data` 开了 FBE，「只能回鸿蒙 adb 拉」 | **这条本来是对的**：`/data` 根目录与 `/data/media` 确实没加密，但 `media/0`、`app`、`cache` 等用户目录**全是 fscrypt 密文名**，用户文件仍然只能回鸿蒙拉 | 挂上后 `ls /mnt/harmony/media/0` 全是 32 字符 Base64 |
-| 6 | 「取消锁屏密码就不加密了」 | DE 用 TEE 密钥与密码无关；只有 `format data` 能变明文 | AOSP FBE 文档 |
-| 7 | 「第三方 recovery 能解密 data」 | TWRP 官方：per-device，华为机型基本无解 | TWRP 官方页面 |
-| 8 | f2fs rw 会「悄悄迁走 checkpoint 布局」 | **不会**：crc 落点取自 `ckpt->checksum_offset` 自身 | 读 `do_checkpoint()` / `update_ckpt_flags()` / `__bitmap_ptr()` |
-| 9 | 麦克风不可用 / 只有 2 路 | **四路 AMIC 全通** | 改走 AMIC，废弃整条 DMIC 路线 |
-| 10 | DMIC 是正路，要补 dmic3/dmic4 pinctrl | 原厂录音时 DMIC 通路**全关**，VA macro 也不用 | 原厂 mixer 真值（`ADC1-4_MIXER` 全 On、`DMIC*` 全 Off） |
-| 11 | 「4 秒触摸空窗」是我们的 bug | 原厂 `THP_AFE_STATUS_SOS` 重置后**故意屏蔽上报 1.4 s**，且是偶发（~10% 亮屏周期） | 鸿蒙侧日志 |
-| 12 | 笔边缘补偿做不到 | **已实现**（1599 帧真值拟合仿射映射） | `pen_diag` 实测 |
-| 13 | RTC 没有电池 | 缺 **SDAM offset**（`nvmem-cells`），`hwclock -w` 报 ENODEV | `RTC_SET_TIME` 报错码 + 补 dts 后一致 |
-| 14 | 休眠坏了 | **一直是好的**，睡 140.8 s；「连不上」是 WiFi/USB 断电的必然 | 看 `PM: suspend entry (deep)` + resume 后零错误 |
-| 15 | 屏幕「右半屏稀疏短横线」是我们的常驻缺陷 | 上游实测现象，**我们复现不了**；实际是 SD SDR104 耦合干扰、部分启动才偶发 | 按概率排查后发现用户根本看不见 |
-| 16 | 环境光要用 `tcs3408` | SEE 里叫 `ambient_light`（华为 SLA1073SC），`"*"` 通配查不出来 | 按名字逐个查 |
-| 17 | 色温功能要做到 KWin `paintScreen` 里 | 用 **Night Color + CRTC gamma LUT**；自编效果因原地合成与旋转裁切必然坏 | 两个 bug 的机理分析 + 已废弃实现 |
-| 18 | 摄像头偏绿是驱动问题 | 缺 `hi846.yaml`；且普通 3×3 CCM 治不了（AWB 没收敛） | 用对角 CCM 后画面回中性 |
-| 19 | 让 sensor 硬件翻转、应用不用翻 | libcamera 配置时会把 VFLIP 复位成 0；两帧不是镜像关系 | `--get-ctrl` 前后对比 |
-| 20 | 数字增益高只是「画质差一点」 | 2.5× 数字增益 + 曝光只用 25% 是噪点主因（−80% 靠采集端） | 五组对照实验 |
-| 21 | 对焦马达坏了 / 没有马达 | `powerdown-gpios` 极性反了，镜片一直在待机 | `gpio154 out low` + `cam-vaf disabled` |
-| 22 | 1080p 硬解「跑不起来」 | 是**固件边界**，能协商资源但不吐帧 | 720p 全通 |
-| 23 | WiFi 起不来是 PCIe 供电/芯片挂死 | 固件竞态：builtin 1.47 s probe 时 rootfs 还没挂 | 固件进 initramfs 后 1.41 s 成功 |
-| 24 | `ls build/xxx.ko` 存在 = 功能可用 | 判据是 `.config` 的 `CONFIG_X=` | 同步新模块集后功能反而消失 |
-| 25 | 「设备是 Ubuntu 26.04」 | **24.04.5 noble**（26.04.1 是插着的安装盘） | `lsb_release` |
-| 26 | `youzjuzi/*` 是我们的主仓库 | **四个上游都不是我们的**，`-main` 是 zip 解包后缀 | 用户当面纠正 |
-| 27 | 「rw 挂载是安全的，`do_checkpoint()` 沿用 `checksum_offset` 写 crc，不会迁移布局」 | **rw 会毁分区**，summary journal 的内容本来就解释不了，写回等于用垃圾覆盖 | 放行 checkpoint 后报 `invalid journal entries nats 349`；手解 summary 块发现 349×13=4539 B 装不进 4 KB 块 |
-| 28 | 「`using deprecated layout of large_nat_bitmap` 是唯一的坎」 | 后面还有两道：journal 内容读不出来、丢了 journal 后 SIT 计数自检不过 | 逐层实测：`invalid journal entries nats 349` → `SIT is corrupted node# 447393 vs 447056` |
-| 29 | 「厂商按 16 KB 页排 journal，位置整体错位」 | **位置没错**，`sum_journal_size` 就是主线的 507（summary 从 1014 起、439 条在 4091 处截断）；错的是 journal **内容**解释不了 | 暴力扫 7 字节 summary 串 + NAT 表反查 6 条全不符 + `data_sum_blocks` 反推 = 2 与盘上 `total_block_count=4` 吻合 |
-| 30 | 「按经典 `struct f2fs_checkpoint` 解析块 512 全是垃圾，说明块选错了」 | **结构偏移错了**：本树 `MAX_ACTIVE_LOGS=16`（NODE/DATA 各 8），`ckpt_flags` 在 +132 不在 +72 | 用 `ckpt_flags==0xc44 / total=4 / start_sum=1 / valid_node_count==报错里的 447056` 四点互证 |
-| 31 | 「RTC 定时唤醒不可用（`rtcwake` 报 `Invalid argument`，rtc0 没有 `wakealarm`）」 | **可用**。根因同第 13 条：SDAM `rtc_offset` 没补之前 `rtc0` 连 `wakealarm` 文件都不存在，`rtcwake` 必然 `EINVAL`。补上后 `rtcwake -m mem -s 60` 一次通过（`success=1`、闹钟 +61 s 实际迟 2 s 醒、中断 2→3、`uptime` 对账一致） | 补 dts 后 `wakealarm` 出现，先设 +8 s 看中断 1→2，再真睡 60 s 验 `suspend_stats` |
 
 ---
 

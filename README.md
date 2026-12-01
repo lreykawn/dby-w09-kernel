@@ -28,7 +28,7 @@ SPDX-License-Identifier: GPL-2.0-only
 
 ## 支持状态
 
-判据、证据与验证过程见 [`docs/PARITY.md`](docs/PARITY.md)，附录 A 记录 31 条后来被推翻的早期结论。
+判据与证据见 [`docs/PARITY.md`](docs/PARITY.md)。
 
 | 子系统 | 状态 | 证据 |
 |:--|:--|:--|
@@ -53,8 +53,6 @@ SPDX-License-Identifier: GPL-2.0-only
 | USB | 可用 | 冷启动 1.98 s 起 xhci，USB 3.1 SS root hub |
 | 内部存储 | 可挂载（erofs 只读 / f2fs 读写） | `sda39` 8 个 APK，`sda40` 为 `/data` |
 | DP Alt Mode | 已绑定，`card1-DP-1` 已注册 | 未接显示器实测 |
-
-真机自检基线（`dby-repair --dry-run`，2026-11-23）：40 项正常，0 项修复，3 项跳过，1 项失败。失败项为 `docker run` 卡死，原因是 7.2.10 收紧了 overlayfs 参数校验，且 Docker 29 默认启用 containerd image store。设置 `{ "features": { "containerd-snapshotter": false } }` 可回退。该问题与移植无关。
 
 ### 面板变体
 
@@ -83,43 +81,12 @@ dby_panel=190_20d
 
 编号从 `0101` 开始而非 `0016`，因为 `0016`–`0021` 已被 [youzjuzi/dby-w09-kernel](https://github.com/youzjuzi/dby-w09-kernel) 使用。同目录下出现同号文件时，按 shell glob 顺序应用会得到一棵顺序错误的树，且不报错。百位分段可以直接看出边界。
 
-### 0001–0015：基线
+- `0001`–`0015`：基线。面板与 DSI 时序、ath11k 跳过校准、ADC 电池温度、ASoC 的 DMA / TDM、重启模式。这 15 个补丁来自 youzjuzi/dby-w09-kernel，逐字节保留，与对方 `main` 分支按 blob SHA 逐个比对，0 差异，详见 [`docs/UPSTREAM-DELTA.md`](docs/UPSTREAM-DELTA.md)。
+- `0101`–`0110`：平台与驱动。触摸驱动 `novatek-n9z`、充电与电量计、背光、`SYSTEM_SUSPEND` 映射、`CMDLINE_EXTEND`、四路模拟麦与 DP 音频、摄像头翻转、Venus 固件版本、PCI 日志、`qcom_glink_smem` 构建。
+- `0111`–`0127`：触摸与手写笔算法。17 个补丁针对 `novatek-n9z` 逐项收敛：轴映射、质心偏置、孤立尖峰、滑帧计数、形状判掌、每节点基线、按压内平滑、抬指冻结、首帧抑制、坏点簇与外环判据。判据与实测值见 `docs/RESEARCH-TOUCH-*.md`。
+- `0128`–`0131`：suspend 合入（上游 `0016`–`0021` 六条压成一条）、笔尖门限诊断、整帧保持帧数与面积判据、按 project id 识别四块面板变体。
 
-面板与 DSI 时序、ath11k 跳过校准、ADC 电池温度、ASoC 的 DMA / TDM、重启模式。
-
-这 15 个补丁来自 youzjuzi/dby-w09-kernel，逐字节保留，与对方 `main` 分支按 blob SHA 逐个比对，0 差异。详见 [`docs/UPSTREAM-DELTA.md`](docs/UPSTREAM-DELTA.md)。
-
-### 0101–0110：平台与驱动
-
-| 补丁 | 内容 |
-|:--|:--|
-| `0101` | 触摸驱动 `novatek-n9z`：新增 5 个文件（驱动 4 个 + 绑定 1 个），修改 Kconfig 与 Makefile，+2,653 行。坐标取自 SLPI 的 AFE/SWR 链路，不走 I2C HID |
-| `0102` | 充电与电量计 `dby-chg`、`dby-fg`、`mt5727` |
-| `0103` | 背光 `rt8555_bl` |
-| `0104` | PSCI 将 `SYSTEM_SUSPEND` 报告为 `deep` |
-| `0105` | arm64 启用 `CMDLINE_EXTEND` |
-| `0106` | 四路模拟麦采集与 USB-C DP 音频，含 `0x000102b5`、`0x000102b6` 两个须在流启动前下发的 AFE 参数 |
-| `0107` | `ov13b10` 垂直翻转，`hi846` 修正 |
-| `0108` | Venus 打印固件版本，抬高 EOS 空缓冲界（1.0.87 → 1.0.96） |
-| `0109` | PCI qcom 宿主初始化失败时输出日志 |
-| `0110` | `qcom_glink_smem` 无条件构建，避免 remoteproc 依赖断链 |
-
-### 0111–0127：触摸与手写笔算法
-
-17 个补丁，针对 `novatek-n9z` 的逐项收敛：轴映射、质心偏置、孤立尖峰、滑帧计数、形状判掌、每节点基线、按压内平滑、抬指冻结、首帧抑制、坏点簇与外环判据。
-
-每个补丁对应 `docs/RESEARCH-TOUCH-*.md` 中的一份实测记录，包含修改前现象、判据与修改后的实测值。例如 `0123` 的抬指冻结阈值取 65% 而非 70%：正常按压时压力在 54–88 区间波动 ±20%，70% 会被波动误判，实测抬指帧全部落在 65% 以下。
-
-### 0128–0131：suspend 合入、笔尖诊断、保持帧与面板变体
-
-| 补丁 | 内容 |
-|:--|:--|
-| `0128` | 合入上游 `0016`–`0021`：typec 唤醒集、DSI 7 nm 的 C-PHY 时钟、面板 12 ms 偏置稳定（原 2 ms）、geni 串口挂起带宽、lpass 宏与 q6afe 的运行时投票。六条压成一条，逐字采用 |
-| `0129` | `novatek-n9z`：`pen_diag=2` 输出笔尖门限的逐帧诊断值 |
-| `0130` | `novatek-n9z`：整帧 0 触点的保持帧数 2 → 6，并加面积判据，避免抬手后粘住 |
-| `0131` | `panel-novatek-nt36523`：按 project id 自动识别四块面板变体，见[面板变体](#面板变体) |
-
-`0128` 与触摸补丁没有文件交集，编号在它们之后不影响应用结果。
+每个补丁的具体改动见 `patches/` 下的文件。
 
 ## 应用补丁
 
@@ -181,16 +148,15 @@ make O=../build -j"$(nproc)" Image dtbs
 
 ## 文档
 
-`docs/` 共 32 篇，按前缀分为四类：
+`docs/` 共 29 篇，按前缀分为三类：
 
 | 前缀 | 数量 | 内容 |
 |:--|:--:|:--|
 | `PARITY`、`UPSTREAM-DELTA` | 2 | 完整技术档案与参考基线差异 |
 | `RESEARCH-*` | 24 | 单点实测记录：现象、判据、结论、被推翻的版本 |
 | `HARMONY-*` | 3 | HarmonyOS 侧取证：笔协议、系统普查、TSA 反解 |
-| `DESIGN-*` | 3 | 应用、品牌、安装器的设计稿 |
 
-排障建议先读 `PARITY` 附录 A，其中记录了已被推翻的结论，可避免重复验证。
+排障先读 `PARITY` 对应章节，先确认该子系统的现行结论再动手。
 
 ## 许可
 

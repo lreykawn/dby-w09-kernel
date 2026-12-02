@@ -1,6 +1,6 @@
 From defad475e770a6597160cd85d25d94eb7b1d0bce Mon Sep 17 00:00:00 2001
 From: reykawn <reykawn@localhost>
-Date: Thu, 03 Dec 2026 06:01:48 +0800
+Date: Thu, 03 Dec 2026 06:41:46 +0800
 Subject: [PATCH] misc: add the Huawei THP touch framework for DBY-W09
 
 原厂触摸栈分两半：内核只做 SPI 取帧，触点在用户态由 aptouch_daemon 解算后
@@ -18,8 +18,31 @@ dby_thp 提供前半段，对外两个字符设备：
 和取负。节点值围绕基线 0x8000 无符号展开，按 int16_t 读会让 0x8016 变成
 -32746，看上去整帧越界。
 
-输入设备由本模块创建，轴范围与触点数上限从 DT 的 huawei,thp_input 节点
-读；本机 DT 没有该节点，走默认值。
+输入设备由本模块创建。原厂 DTBO 在 huawei_thp@10 下挂了 thp_input_dev 与
+thp_pen_input_dev 两个子节点，另有一批开关属性；本机 7.2 设备树的触摸节点
+是给自研 novatek-n9z 写的，这些子节点与属性都不存在。缺失时按原厂 DTBO 的
+取值兜底，而不是留 0：
+
+  abs_max_x / abs_max_y                 1600 / 2560
+  magnification_of_finger_resolution    8
+  max_x / max_y（笔）                   12800 / 20480
+  max_pressure（笔）                    16384
+  pen_supported                         1
+  pen_mt_enable_flag                    1
+  send_bt_status_to_fw                  1
+  send_adsorption_status_to_fw          1
+  support_stylus3_plam_suppression      1
+
+留 0 的后果各不相同。pen_supported 为 0 时 mt_wrapper 不注册笔设备，用户态
+回推笔坐标全部被 "not support pen" 拒掉；send_bt_status_to_fw 为 0 时内核不
+把笔的连接状态通知固件，固件停在「无活动笔」模式，笔的电信号被当成手指。
+
+笔的轴还要单独声明物理分辨率。libinput 要求 tablet 设备的 ABS_X/ABS_Y 的
+resolution 非零，否则整台设备被丢弃（missing tablet capabilities:
+resolution），事件生成得再正确也到不了合成器。Android 的 InputReader 不校验
+这一项，所以原厂 DTBO 里没有对应属性，只有走 libinput 的桌面环境才会暴露。
+取值按面板物理尺寸反算：10.95 英寸 16:10，显示区 235.8 x 147.4 mm，笔轴
+0..12800 / 0..20480 对应 1600 x 2560 px，两个方向都是 86.8 units/mm，取 87。
 
 三处与源码树直接搬过来的不同：
 
@@ -62,11 +85,11 @@ CONFIG_DBY_THP=m。设备没有 /lib/modules，要让它在启动时自动可用
  drivers/misc/dby_thp/huawei_thp.h                  | 1216 ++++
  drivers/misc/dby_thp/huawei_thp_attr.c             | 1815 +++++
  drivers/misc/dby_thp/huawei_thp_attr.h             |   25 +
- drivers/misc/dby_thp/huawei_thp_core.c             | 7309 ++++++++++++++++++++
+ drivers/misc/dby_thp/huawei_thp_core.c             | 7353 ++++++++++++++++++++
  drivers/misc/dby_thp/huawei_thp_log.c              |  265 +
  drivers/misc/dby_thp/huawei_thp_log.h              |   71 +
- drivers/misc/dby_thp/huawei_thp_mt_wrapper.c       | 2088 ++++++
- drivers/misc/dby_thp/huawei_thp_mt_wrapper.h       |  278 +
+ drivers/misc/dby_thp/huawei_thp_mt_wrapper.c       | 2129 ++++++
+ drivers/misc/dby_thp/huawei_thp_mt_wrapper.h       |  292 +
  drivers/misc/dby_thp/huawei_tp_tui.h               |   62 +
  drivers/misc/dby_thp/novatek_thp.c                 | 1480 ++++
  drivers/misc/dby_thp/stub/ap_sensor_route.h        |  115 +
@@ -92,7 +115,7 @@ CONFIG_DBY_THP=m。设备没有 /lib/modules，要让它在启动时自动可用
  drivers/misc/dby_thp/stub/trace-events-touch.h     |  109 +
  drivers/misc/dby_thp/stub/tui.h                    |    1 +
  drivers/misc/dby_thp/touchscreen_interface.h       |   43 +
- 42 files changed, 16125 insertions(+)
+ 42 files changed, 16224 insertions(+)
 
 diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
 index 390256e..386e748 100644
@@ -3924,10 +3947,10 @@ index 0000000..4af2da2
 +#endif
 diff --git a/drivers/misc/dby_thp/huawei_thp_core.c b/drivers/misc/dby_thp/huawei_thp_core.c
 new file mode 100644
-index 0000000..fc79a56
+index 0000000..6321ac0
 --- /dev/null
 +++ b/drivers/misc/dby_thp/huawei_thp_core.c
-@@ -0,0 +1,7309 @@
+@@ -0,0 +1,7353 @@
 +/*
 + * Huawei Touchscreen Driver
 + *
@@ -9617,6 +9640,19 @@ index 0000000..fc79a56
 +	if (!rc) {
 +		cd->pen_supported = value;
 +		thp_log_info("%s:pen_supported %u\n", __func__, value);
++	} else {
++		/*
++		 * 本机 7.2 设备树的触摸节点原来是给自研 novatek-n9z 写的，
++		 * 没有原厂那批 THP 属性。原厂 DTBO 的同一节点上
++		 * pen_supported = 1，缺它则 mt_wrapper 不注册笔设备，
++		 * 笔的 ioctl 全部返回 not support pen。
++		 *
++		 * 这里取原厂值兜底而不是留 0：属性一旦写进设备树，
++		 * 上面的分支优先生效，兜底自动失效。
++		 */
++		cd->pen_supported = 1;
++		thp_log_info("%s:pen_supported absent, default %u\n",
++			__func__, cd->pen_supported);
 +	}
 +
 +	rc = of_property_read_u32(thp_node, "pen_mt_enable_flag",
@@ -9625,6 +9661,10 @@ index 0000000..fc79a56
 +		cd->pen_mt_enable_flag = value;
 +		thp_log_info("%s:pen_mt_enable_flag configed %u\n",
 +			__func__, value);
++	} else {
++		cd->pen_mt_enable_flag = 1;
++		thp_log_info("%s:pen_mt_enable_flag absent, default %u\n",
++			__func__, cd->pen_mt_enable_flag);
 +	}
 +
 +	rc = of_property_read_u32(thp_node, "pen_change_protocol", &value);
@@ -9633,11 +9673,30 @@ index 0000000..fc79a56
 +		thp_log_info("%s:pen_change_protocol %u\n", __func__, value);
 +	}
 +
++	/*
++	 * 下面三项原厂都是 1。它们不是可选优化，是笔能不能出数据的前置条件：
++	 *
++	 *   send_bt_status_to_fw          —— 允许内核把 STYLUS3_CONNECT 状态
++	 *                                    下发固件（0xC2 长命令）。为 0 时
++	 *                                    固件永远不知道笔在位，AFE 停在
++	 *                                    「无活动笔」扫描模式，笔信号只能
++	 *                                    被当成一个普通手指电容点。
++	 *   send_adsorption_status_to_fw  —— 同上，决定连接命令用 CONNECT 还是
++	 *                                    CONNECT_NEAR（笔吸在边框上时用后者）。
++	 *   support_stylus3_plam_suppression —— 允许用户态设置掌压抑制，
++	 *                                    缺失时该 ioctl 返回 -EINVAL。
++	 *
++	 * 缺省取原厂值，属性一旦写进设备树即由上面的分支覆盖。
++	 */
 +	rc = of_property_read_u32(thp_node, "send_bt_status_to_fw", &value);
 +	if (!rc) {
 +		cd->send_bt_status_to_fw = value;
 +		thp_log_info("%s: send_bt_status_to_fw %u\n", __func__,
 +			value);
++	} else {
++		cd->send_bt_status_to_fw = 1;
++		thp_log_info("%s: send_bt_status_to_fw absent, default %u\n",
++			__func__, cd->send_bt_status_to_fw);
 +	}
 +
 +	rc = of_property_read_u32(thp_node, "send_adsorption_status_to_fw",
@@ -9646,6 +9705,10 @@ index 0000000..fc79a56
 +		cd->send_adsorption_status_to_fw = value;
 +		thp_log_info("%s: send_adsorption_status_to_fw %u\n", __func__,
 +			value);
++	} else {
++		cd->send_adsorption_status_to_fw = 1;
++		thp_log_info("%s: send_adsorption_status_to_fw absent, default %u\n",
++			__func__, cd->send_adsorption_status_to_fw);
 +	}
 +
 +	rc = of_property_read_u32(thp_node,
@@ -9654,6 +9717,10 @@ index 0000000..fc79a56
 +		cd->support_stylus3_plam_suppression = value;
 +		thp_log_info("%s: support_stylus3_plam_suppression %u\n",
 +			__func__, value);
++	} else {
++		cd->support_stylus3_plam_suppression = 1;
++		thp_log_info("%s: support_stylus3_plam_suppression absent, default %u\n",
++			__func__, cd->support_stylus3_plam_suppression);
 +	}
 +
 +	rc = of_property_read_u32(thp_node, "unsupported_stylus", &value);
@@ -11587,10 +11654,10 @@ index 0000000..c58e001
 +
 diff --git a/drivers/misc/dby_thp/huawei_thp_mt_wrapper.c b/drivers/misc/dby_thp/huawei_thp_mt_wrapper.c
 new file mode 100644
-index 0000000..7c0f225
+index 0000000..126d864
 --- /dev/null
 +++ b/drivers/misc/dby_thp/huawei_thp_mt_wrapper.c
-@@ -0,0 +1,2088 @@
+@@ -0,0 +1,2129 @@
 +/*
 + * Huawei Touchscreen Driver
 + *
@@ -11662,7 +11729,18 @@ index 0000000..7c0f225
 +#define SUPPORT_PEN_PROTOCOL_CODE 4
 +#define SINGLE_TAP 1
 +#define DOUBLE_TAP 2
-+#define DEFAULT_MAGNIFICATION 1
++/*
++ * 手指分辨率放大倍数。input_set_abs_params() 用的是
++ * abs_max_{x,y} * magnification，而用户态回推的坐标也是这个量级，
++ * 两边必须一致。
++ *
++ * 原厂 DTBO 的 thp_input_dev 节点是 abs_max_x = 1600、abs_max_y = 2560，
++ * magnification_of_finger_resolution = 8，即声明 0..12799 / 0..20479，
++ * 与 HarmonyOS 侧 ABS_X 0..12800、ABS_Y 0..20480 一致（dumpsys input 里
++ * XScale = YScale = 0.125）。本机设备树没有该节点，走默认值，因此这里的
++ * 默认值取原厂那一组，而不是华为某个通用面板的 1079 x 1919 / 1。
++ */
++#define DEFAULT_MAGNIFICATION 8
 +#define MAX_MAGNIFICATION 16
 +
 +#ifdef CONFIG_HUAWEI_THP_QCOM
@@ -13163,8 +13241,14 @@ index 0000000..7c0f225
 +
 +static void set_default_input_config(struct thp_input_dev_config *input_config)
 +{
-+	input_config->abs_max_x = THP_MT_WRAPPER_MAX_X;
-+	input_config->abs_max_y = THP_MT_WRAPPER_MAX_Y;
++	/*
++	 * 本机 DT 没有 huawei,thp_input 节点（原厂 DBY-W09 的 DTBO 里有），
++	 * 走这条路。轴范围取原厂值 1600 x 2560，放大倍数见
++	 * DEFAULT_MAGNIFICATION 的说明；用华为通用面板的 1079 x 1919 会让
++	 * 声明范围只有 0..1078，右侧与下侧三分之一被 clamp 掉。
++	 */
++	input_config->abs_max_x = 1600;
++	input_config->abs_max_y = 2560;
 +	input_config->abs_max_z = THP_MT_WRAPPER_MAX_Z;
 +	input_config->major_max = THP_MT_WRAPPER_MAX_MAJOR;
 +	input_config->minor_max = THP_MT_WRAPPER_MAX_MINOR;
@@ -13327,8 +13411,24 @@ index 0000000..7c0f225
 +	thp_dev_node = of_find_compatible_node(NULL, NULL,
 +		THP_PEN_INPUT_DEV_COMPATIBLE);
 +	if (!thp_dev_node) {
-+		thp_log_info("%s:thp_dev_node not found\n", __func__);
-+		goto err;
++		/*
++		 * 本机 DT 没有 huawei,thp_pen_input 节点。取原厂 DTBO 里
++		 * 同一节点的值兜底，否则这里返回 -EINVAL，笔设备注册失败，
++		 * 用户态回推笔坐标全部被 not support pen 拒掉。
++		 *
++		 * 原厂值：max_x = 0x3200 (12800)，max_y = 0x5000 (20480)，
++		 * max_pressure = 0x4000 (16384)。前两个是面板 px 的 8 倍，
++		 * 压力 14 位，与 HarmonyOS 侧 ABS_X/Y/PRESSURE 的量程一致。
++		 * 倾斜轴原厂没写，沿用代码默认的 ±90。
++		 */
++		thp_log_info("%s:node absent, use stock DBY-W09 values\n",
++			__func__);
++		config->max_x = 12800;
++		config->max_y = 20480;
++		config->pressure = 16384;
++		config->max_tilt_x = THP_PEN_WRAPPER_TILT_MAX_X;
++		config->max_tilt_y = THP_PEN_WRAPPER_TILT_MAX_X;
++		return 0;
 +	}
 +
 +	rc = of_property_read_u32(thp_dev_node, "max_x",
@@ -13397,6 +13497,14 @@ index 0000000..7c0f225
 +	input_set_abs_params(pen_dev, ABS_TILT_Y,
 +		-1 * g_thp_mt_wrapper->input_pen_dev_config.max_tilt_y,
 +		g_thp_mt_wrapper->input_pen_dev_config.max_tilt_y, 0, 0);
++	/*
++	 * input_set_abs_params() 把 resolution 清成 0，必须在它之后单独设。
++	 * libinput 见到 resolution 为 0 会整台设备丢弃（报 missing tablet
++	 * capabilities: resolution），事件到了用户态也不产生 tablet tool 事件，
++	 * 表现就是「笔能点亮屏幕但画不出任何东西」。
++	 */
++	input_abs_set_res(pen_dev, ABS_X, THP_PEN_RESOLUTION);
++	input_abs_set_res(pen_dev, ABS_Y, THP_PEN_RESOLUTION);
 +	__set_bit(TS_STYLUS_WAKEUP_TO_MEMO, pen_dev->keybit);
 +	__set_bit(TS_STYLUS_WAKEUP_SCREEN_ON, pen_dev->keybit);
 +	return 0;
@@ -13681,10 +13789,10 @@ index 0000000..7c0f225
 +
 diff --git a/drivers/misc/dby_thp/huawei_thp_mt_wrapper.h b/drivers/misc/dby_thp/huawei_thp_mt_wrapper.h
 new file mode 100644
-index 0000000..a173991
+index 0000000..1e0e61a
 --- /dev/null
 +++ b/drivers/misc/dby_thp/huawei_thp_mt_wrapper.h
-@@ -0,0 +1,278 @@
+@@ -0,0 +1,292 @@
 +/*
 + * Huawei Touchscreen Driver
 + *
@@ -13721,6 +13829,20 @@ index 0000000..a173991
 +#define THP_MT_WRAPPER_TOOL_TYPE_MAX 1
 +#define THP_MT_WRAPPER_TOOL_TYPE_STYLUS 1
 +#define THP_PEN_WRAPPER_TILT_MAX_X 90
++
++/*
++ * 笔坐标轴的物理分辨率，单位 units/mm。
++ *
++ * libinput 注册 tablet 设备时要求 ABS_X/ABS_Y 的 resolution 非零，否则整台
++ * 设备被判为 "missing tablet capabilities: resolution" 并丢弃，坐标事件不会
++ * 到达合成器。Android 的 InputReader 不校验这一项，所以原厂 DTBO 里没有对应
++ * 属性，走 vendor 内核时无需声明。
++ *
++ * 取值按面板物理尺寸反算：DBY-W09 为 10.95 英寸 16:10，显示区 235.8 x 147.4 mm。
++ * 笔轴范围 0..12800 对应面板 1600 px（147.4 mm），0..20480 对应 2560 px
++ * （235.8 mm），两个方向都是 86.8 units/mm，取整为 87。
++ */
++#define THP_PEN_RESOLUTION 87
 +
 +#define TS_MAX_PEN_BUTTON 2
 +#define TS_PEN_BUTTON_NONE 0

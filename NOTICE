@@ -26,6 +26,17 @@ Board device tree (not distributed)
     in youzjuzi/dby-w09-kernel, and locally extracted panel and memory data.
     GPIO and supply values were cross-checked against this unit's runtime FDT.
 
+0132  drivers/misc/dby_thp/  (Huawei THP touch framework)
+    Huawei Technologies Co., Ltd., GPL-2.0. Taken from the downstream vendor
+    kernel published for this device. The copyright and licence headers in
+    each file are left as they were. Local changes are confined to
+    dby_thp_stub.c (substitutes for Huawei subsystems absent from 7.2.10),
+    dby_thp_fw.c (Novatek firmware download, written here against the same
+    chip sequence the in-tree novatek-n9z driver uses), and the three lines of
+    dby_thp_compat.c and novatek_thp.c that call them. The matching vendor
+    userspace daemon and its parameter blobs are not distributed by this
+    project; see the NOTICE in dby-w09-services.
+
 Vendor firmware (not distributed)
     Extracted by the device owner from their own tablet. Not licensed by this
     project, not redistributable, and not required to build the kernel image.

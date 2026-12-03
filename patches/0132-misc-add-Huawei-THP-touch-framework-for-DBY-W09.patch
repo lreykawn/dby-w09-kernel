@@ -54,10 +54,11 @@ resolution），事件生成得再正确也到不了合成器。Android 的 Inpu
      调用点位于原厂 DTS 关闭的分支上（project_in_tp = 0，无
      projectid_from_panel_ver），dby_thp_stub.c 让它们返回失败而不是猜
      一个值，驱动于是留在原有的回退路径。
-  3. project id 原本由 lcdkit 的 get_project_id 提供。stub 直接给出本机
-     面板的工程号 W2599Z2700，取自 HarmonyOS 侧 touch_chip_info 的自报
-     值，与本机 DRM 面板识别未命中时退到的默认变体 290_20d 一致。该值有
-     三处用处：内核据此解析 IC 与屏厂名，用户态据此在
+  3. project id 原本由 lcdkit 的 get_project_id 提供。stub 给出默认值
+     W2599Z2700，取自 HarmonyOS 侧 touch_chip_info 的自报值，与本机 DRM
+     面板识别命中的变体 290_20d 一致；另做成模块参数 project_id，换屏后
+     用 insmod dby_thp.ko project_id=W2599Z1300 即可换参数表，不必重编。
+     该值有三处用处：内核据此解析 IC 与屏厂名，用户态据此在
      thp_project_id_match_rules.xml 里选中 feature 位图（0x78，bit10 为
      0，即 libthp.so 而非 libthp_v3.so），并据此加载对应的 libafehal
      参数表。给成空串会让用户态落到兜底规则，走错版本。
@@ -70,52 +71,59 @@ resolution），事件生成得再正确也到不了合成器。Android 的 Inpu
 定。THP 的 of_match_table 认 novatek,n9z-spi，dts 不需要改动；切换靠
 spi14.0 的 unbind/bind 配 insmod/rmmod，见 dby-w09-services 的 thp/。
 
+  4. 原厂 thp_ioctl_set_callback_events() 在「上一个事件还没被取走」时
+     返回 -EBUSY。取走动作由 GET_CALLBACK_EVENTS 完成，而那个 ioctl 要等
+     固件经中断回报事件之后才会被调用；本机固件从不上报该事件，标志位因
+     此永远为真，用户态的每次笔状态上报都拿到 -EBUSY，笔的频率与压力全
+     部卡在用户态，dmesg 持续刷 callback event not handle, need retry。
+     改为覆盖写入：事件本义就是「最新一份」，丢弃旧的不会丢语义。
+
 CONFIG_DBY_THP=m。设备没有 /lib/modules，要让它在启动时自动可用需要把
 它编进 Image，或由用户态在挂载 rootfs 之后自行加载。
 ---
- drivers/misc/Kconfig                               |    1 +
- drivers/misc/Makefile                              |    1 +
- drivers/misc/dby_thp/Kconfig                       |    9 +
- drivers/misc/dby_thp/Makefile                      |   10 +
- drivers/misc/dby_thp/dby_thp_compat.c              |   75 +
- drivers/misc/dby_thp/dby_thp_fw.c                  |  395 ++
- drivers/misc/dby_thp/dby_thp_fw.h                  |   13 +
- drivers/misc/dby_thp/dby_thp_stub.c                |   96 +
- drivers/misc/dby_thp/huawei_pen_clk.h              |   95 +
- drivers/misc/dby_thp/huawei_thp.h                  | 1216 ++++
+ drivers/misc/Kconfig                               |    1 
+ drivers/misc/Makefile                              |    1 
+ drivers/misc/dby_thp/Kconfig                       |    9 
+ drivers/misc/dby_thp/Makefile                      |   10 
+ drivers/misc/dby_thp/dby_thp_compat.c              |   75 
+ drivers/misc/dby_thp/dby_thp_fw.c                  |  395 +
+ drivers/misc/dby_thp/dby_thp_fw.h                  |   13 
+ drivers/misc/dby_thp/dby_thp_stub.c                |  108 
+ drivers/misc/dby_thp/huawei_pen_clk.h              |   95 
+ drivers/misc/dby_thp/huawei_thp.h                  | 1216 +++
  drivers/misc/dby_thp/huawei_thp_attr.c             | 1815 +++++
- drivers/misc/dby_thp/huawei_thp_attr.h             |   25 +
+ drivers/misc/dby_thp/huawei_thp_attr.h             |   25 
  drivers/misc/dby_thp/huawei_thp_core.c             | 7353 ++++++++++++++++++++
  drivers/misc/dby_thp/huawei_thp_log.c              |  265 +
- drivers/misc/dby_thp/huawei_thp_log.h              |   71 +
- drivers/misc/dby_thp/huawei_thp_mt_wrapper.c       | 2129 ++++++
+ drivers/misc/dby_thp/huawei_thp_log.h              |   71 
+ drivers/misc/dby_thp/huawei_thp_mt_wrapper.c       | 2134 ++++++
  drivers/misc/dby_thp/huawei_thp_mt_wrapper.h       |  292 +
- drivers/misc/dby_thp/huawei_tp_tui.h               |   62 +
+ drivers/misc/dby_thp/huawei_tp_tui.h               |   62 
  drivers/misc/dby_thp/novatek_thp.c                 | 1480 ++++
- drivers/misc/dby_thp/stub/ap_sensor_route.h        |  115 +
- .../hwpower/common_module/power_event_ne.h         |   29 +
- drivers/misc/dby_thp/stub/contexthub_recovery.h    |    1 +
- drivers/misc/dby_thp/stub/dsi_panel.h              |    1 +
- .../stub/huawei_platform/devdetect/hw_dev_dec.h    |    1 +
- .../misc/dby_thp/stub/huawei_platform/log/hw_log.h |   33 +
- .../stub/huawei_platform/sensor/hw_comm_pmic.h     |    1 +
- .../dby_thp/stub/hwmanufac/dev_detect/dev_detect.h |  134 +
- .../stub/hwmanufac/runmode_type/runmode_type.h     |   23 +
- drivers/misc/dby_thp/stub/hwspinlock_internal.h    |   69 +
- drivers/misc/dby_thp/stub/lcd_kit_core.h           |   33 +
- drivers/misc/dby_thp/stub/lcdkit_ext.h             |   13 +
- drivers/misc/dby_thp/stub/lcdkit_tp.h              |    1 +
- drivers/misc/dby_thp/stub/linux/huawei_compat.h    |   53 +
- .../misc/dby_thp/stub/linux/hwspinlock_internal.h  |   69 +
- .../misc/dby_thp/stub/linux/mtd/hw_nve_interface.h |   34 +
- drivers/misc/dby_thp/stub/linux/of_gpio.h          |   17 +
- .../misc/dby_thp/stub/linux/spi/spi-geni-qcom.h    |   14 +
- drivers/misc/dby_thp/stub/ps_sensor.h              |   26 +
- drivers/misc/dby_thp/stub/sensor_scp.h             |    1 +
- drivers/misc/dby_thp/stub/trace-events-touch.h     |  109 +
- drivers/misc/dby_thp/stub/tui.h                    |    1 +
- drivers/misc/dby_thp/touchscreen_interface.h       |   43 +
- 42 files changed, 16224 insertions(+)
+ drivers/misc/dby_thp/stub/ap_sensor_route.h        |  115 
+ .../hwpower/common_module/power_event_ne.h         |   29 
+ drivers/misc/dby_thp/stub/contexthub_recovery.h    |    1 
+ drivers/misc/dby_thp/stub/dsi_panel.h              |    1 
+ .../stub/huawei_platform/devdetect/hw_dev_dec.h    |    1 
+ .../misc/dby_thp/stub/huawei_platform/log/hw_log.h |   33 
+ .../stub/huawei_platform/sensor/hw_comm_pmic.h     |    1 
+ .../dby_thp/stub/hwmanufac/dev_detect/dev_detect.h |  134 
+ .../stub/hwmanufac/runmode_type/runmode_type.h     |   23 
+ drivers/misc/dby_thp/stub/hwspinlock_internal.h    |   69 
+ drivers/misc/dby_thp/stub/lcd_kit_core.h           |   33 
+ drivers/misc/dby_thp/stub/lcdkit_ext.h             |   13 
+ drivers/misc/dby_thp/stub/lcdkit_tp.h              |    1 
+ drivers/misc/dby_thp/stub/linux/huawei_compat.h    |   53 
+ .../misc/dby_thp/stub/linux/hwspinlock_internal.h  |   69 
+ .../misc/dby_thp/stub/linux/mtd/hw_nve_interface.h |   34 
+ drivers/misc/dby_thp/stub/linux/of_gpio.h          |   17 
+ .../misc/dby_thp/stub/linux/spi/spi-geni-qcom.h    |   14 
+ drivers/misc/dby_thp/stub/ps_sensor.h              |   26 
+ drivers/misc/dby_thp/stub/sensor_scp.h             |    1 
+ drivers/misc/dby_thp/stub/trace-events-touch.h     |  109 
+ drivers/misc/dby_thp/stub/tui.h                    |    1 
+ drivers/misc/dby_thp/touchscreen_interface.h       |   43 
+ 42 files changed, 16241 insertions(+)
 
 diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
 index 390256e..386e748 100644
@@ -670,10 +678,10 @@ index 0000000..d2b2038
 +#endif /* __DBY_THP_FW_H__ */
 diff --git a/drivers/misc/dby_thp/dby_thp_stub.c b/drivers/misc/dby_thp/dby_thp_stub.c
 new file mode 100644
-index 0000000..383532a
+index 0000000..e456554
 --- /dev/null
 +++ b/drivers/misc/dby_thp/dby_thp_stub.c
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,108 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * dby_thp_stub.c - minimal stubs for Huawei subsystems absent from the 6.18 GKI
@@ -686,6 +694,7 @@ index 0000000..383532a
 + */
 +#include <linux/types.h>
 +#include <linux/notifier.h>
++#include <linux/module.h>
 +#include "huawei_thp.h"
 +#include <linux/mtd/hw_nve_interface.h>
 +
@@ -742,6 +751,17 @@ index 0000000..383532a
 + */
 +#define DBY_THP_PROJECT_ID "W2599Z2700"
 +
++/*
++ * 用户态按项目名加载 libafehal<project>.so，四个工程号对应四套 AFE 参数。
++ * 本机认的是 Z2700，但手上只有从 vendor 分区提出的 Z1300 那一套；两个工程号
++ * 的 match_rules 都是 feature 0x78（v1），换它只换参数表。做成模块参数，
++ * 换库时 insmod dby_thp.ko project_id=W2599Z1300 即可，不必重编。
++ */
++static char dby_thp_project_id[16] = DBY_THP_PROJECT_ID;
++module_param_string(project_id, dby_thp_project_id,
++		    sizeof(dby_thp_project_id), 0644);
++MODULE_PARM_DESC(project_id, "面板工程号，决定 daemon 加载哪套 libafehal 参数");
++
 +int hostprocessing_get_project_id_for_udp(char *out, int len);
 +
 +int hostprocessing_get_project_id(char *out, int len)
@@ -751,8 +771,8 @@ index 0000000..383532a
 +	if (!out || len <= 0)
 +		return -EINVAL;
 +
-+	while (DBY_THP_PROJECT_ID[i] && i < len - 1) {
-+		out[i] = DBY_THP_PROJECT_ID[i];
++	while (dby_thp_project_id[i] && i < len - 1) {
++		out[i] = dby_thp_project_id[i];
 +		i++;
 +	}
 +	out[i] = '\0';
@@ -11654,10 +11674,10 @@ index 0000000..c58e001
 +
 diff --git a/drivers/misc/dby_thp/huawei_thp_mt_wrapper.c b/drivers/misc/dby_thp/huawei_thp_mt_wrapper.c
 new file mode 100644
-index 0000000..126d864
+index 0000000..46d0e65
 --- /dev/null
 +++ b/drivers/misc/dby_thp/huawei_thp_mt_wrapper.c
-@@ -0,0 +1,2129 @@
+@@ -0,0 +1,2134 @@
 +/*
 + * Huawei Touchscreen Driver
 + *
@@ -12800,11 +12820,16 @@ index 0000000..126d864
 +		thp_log_err("arg == 0\n");
 +		return -EINVAL;
 +	}
-+	if (atomic_read(&cd->callback_event_flag) != false) {
-+		thp_log_err("%s,callback event not handle, need retry\n",
++	/*
++	 * 原厂这里在事件未被取走时返回 -EBUSY。取走动作由 GET_CALLBACK_EVENTS
++	 * 完成，而那个 ioctl 要等固件经中断回报事件后才被调用。本机固件从不上报
++	 * 该事件，标志位因此永远为真，蓝牙笔线程每次上报都拿到 -EBUSY，笔的
++	 * 频率与压力数据全部卡在用户态，HPP3 上行也就起不来。
++	 * 改为覆盖写入：事件本来就是「最新一份」，丢掉旧的不会丢语义。
++	 */
++	if (atomic_read(&cd->callback_event_flag) != false)
++		thp_log_info("%s,callback event pending, overwrite\n",
 +			__func__);
-+		return -EBUSY;
-+	}
 +	if (copy_from_user(&cd->stylus3_callback_event,
 +		argp, sizeof(cd->stylus3_callback_event))) {
 +		thp_log_err("%s Failed to copy_from_user\n", __func__);

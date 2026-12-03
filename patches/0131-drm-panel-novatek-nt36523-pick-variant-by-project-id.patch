@@ -31,6 +31,14 @@ lcd_kit_debussy_*_10p9_qcom 节点，各带完整 on/off 命令表）：
 那时读失败会把已经认对的屏退回默认表。两轮都认不出时退到 290_20d，
 也就是实机验证过的那块，最坏结果与认识变体之前相同。
 
+双 DSI 同步模式下只有 slave link 会把命令真正发出去：
+msm_dsi_manager_cmd_xfer_trigger() 对 IS_SYNC_NEEDED 的 master（DSI_0）
+直接返回 false，不触发 DMA，读回的值恒为 0。此前只读 dsi[0]，每次开机都
+读到全 0 拼不出工程名，于是四次开机四次退回默认表 —— 看上去像「识别不
+命中」，实际是命令根本没发。改为两条 link 依次尝试，先回包的那条为准。
+另外读时临时置 MIPI_DSI_MODE_LPM：不置这一位，msm 的 xfer_prepare 会把
+链路切到 HS 命令模式，与正在输出的 video 流抢同一条 link，读同样会失败。
+
 刷新率切换（0x2a 页那条）只在 290_20d 上启用：其余变体的页布局不同，
 发过去轻则无效重则花屏，而它们的初始化表本身已按 60 Hz 配好。
 
@@ -39,14 +47,22 @@ lcd_kit_debussy_*_10p9_qcom 节点，各带完整 on/off 命令表）：
 
 四套表每条载荷最长 6 字节、最大 wait 120 ms，命令结构体 data[6] 不必加宽。
 ---
- drivers/gpu/drm/panel/panel-novatek-nt36523.c | 188 ++++++++++++++++--
- 1 file changed, 176 insertions(+), 12 deletions(-)
+ drivers/gpu/drm/panel/panel-novatek-nt36523.c |  285 ++++++++++++++++++++++++-
+ 1 file changed, 273 insertions(+), 12 deletions(-)
 
 diff --git a/drivers/gpu/drm/panel/panel-novatek-nt36523.c b/drivers/gpu/drm/panel/panel-novatek-nt36523.c
-index ed12417..340c948 100644
+index ed12417..9b9fdf0 100644
 --- a/drivers/gpu/drm/panel/panel-novatek-nt36523.c
 +++ b/drivers/gpu/drm/panel/panel-novatek-nt36523.c
-@@ -15,6 +15,7 @@
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <linux/backlight.h>
++#include <linux/ctype.h>
+ #include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/interrupt.h>
+@@ -15,6 +16,7 @@
  #include <linux/of_graph.h>
  #include <linux/regulator/consumer.h>
  #include <linux/spinlock.h>
@@ -54,7 +70,7 @@ index ed12417..340c948 100644
  #include <linux/workqueue.h>
  
  #include <video/mipi_display.h>
-@@ -1252,8 +1253,41 @@ struct dby_w09_cmd {
+@@ -1252,8 +1254,41 @@ struct dby_w09_cmd {
  	u8 data[6];
  };
  
@@ -98,23 +114,69 @@ index ed12417..340c948 100644
  
  static int dby_w09_send(struct panel_info *pinfo,
  			const struct dby_w09_cmd *cmds, size_t count, u16 flags)
-@@ -1289,6 +1323,118 @@ static int dby_w09_send(struct panel_info *pinfo,
+@@ -1289,6 +1324,214 @@ static int dby_w09_send(struct panel_info *pinfo,
  	return 0;
  }
  
-+/* 读一个 DCS 寄存器。只读 link 0：两块 DDIC 的工程名是同一串。 */
++/* 读一个 DCS 寄存器。两块 DDIC 的工程名是同一串，哪条 link 先回包就用哪条。 */
 +static int dby_w09_dcs_read(struct panel_info *pinfo, u8 reg, u8 *val)
 +{
-+	struct mipi_dsi_device *dsi = pinfo->dsi[0];
-+	ssize_t n;
++	int link;
 +
-+	if (!dsi || !dsi->host || !dsi->host->ops || !dsi->host->ops->transfer)
-+		return -EOPNOTSUPP;
++	/*
++	 * 两条 link 都要试：DBY-W09 是 bonded DSI，msm 的
++	 * msm_dsi_manager_cmd_xfer_trigger() 在同步模式下对 master（DSI_0）
++	 * 直接 return false，命令根本不会触发 DMA，读回来恒为 0。真正能把
++	 * 命令送到面板的是 slave link（DSI_1）—— 它会先在 DSI_0 上 commit，
++	 * 再在自己上 commit。
++	 *
++	 * 只读 dsi[0] 就是之前读工程名一直失败、只能退默认表的全部原因。
++	 */
++	for (link = 0; link < ARRAY_SIZE(pinfo->dsi); link++) {
++		struct mipi_dsi_device *dsi = pinfo->dsi[link];
++		u32 saved_flags;
++		ssize_t n;
 +
-+	n = mipi_dsi_dcs_read(dsi, reg, val, 1);
-+	if (n < 0)
-+		return (int)n;
-+	return n == 1 ? 0 : -EIO;
++		if (!dsi || !dsi->host || !dsi->host->ops ||
++		    !dsi->host->ops->transfer)
++			continue;
++
++		/*
++		 * mipi_dsi_dcs_read() 自己构造的消息不带 flags，LP 只能由
++		 * mode_flags 传递（drm_mipi_dsi.c 里 mipi_dsi_device_transfer
++		 * 见到 MIPI_DSI_MODE_LPM 才补 MIPI_DSI_MSG_USE_LPM）。不置
++		 * 这一位，msm 的 xfer_prepare 会 dsi_set_tx_power_mode(0) 把
++		 * 链路切到 HS 命令模式，与正在输出的 video 流抢同一条 link。
++		 */
++		saved_flags = dsi->mode_flags;
++		dsi->mode_flags |= MIPI_DSI_MODE_LPM;
++		n = mipi_dsi_dcs_read(dsi, reg, val, 1);
++		dsi->mode_flags = saved_flags;
++
++		if (n == 1)
++			return 0;
++	}
++
++	return -EIO;
++}
++
++/*
++ * 复位之后 DDIC 处于 sleep in，DCS 读一律无响应；必须先发 sleep out 并等它
++ * 内部稳压与振荡器起来（常规 120 ms），读才有回包。读完不做反向操作 ——
++ * 紧接着灌初始化表，表里本来就带自己的 sleep out，重复发是幂等的。
++ */
++static int dby_w09_wake_for_id(struct panel_info *pinfo)
++{
++	static const struct dby_w09_cmd exit_sleep = {
++		MIPI_DSI_DCS_SHORT_WRITE, 0, 1, { MIPI_DCS_EXIT_SLEEP_MODE }
++	};
++	int ret;
++
++	ret = dby_w09_send(pinfo, &exit_sleep, 1, MIPI_DSI_MSG_USE_LPM);
++	if (ret)
++		return ret;
++	msleep(120);
++	return 0;
 +}
 +
 +/*
@@ -123,6 +185,7 @@ index ed12417..340c948 100644
 + * 命令形态照抄原厂 project-id-cmds：一条切页命令，然后 10 条 0x06 各读
 + * 1 字节。原厂每步之间留 10 ms，这里靠每条命令自己的 delay 字段还原。
 + */
++
 +static int dby_w09_read_project_id(struct panel_info *pinfo,
 +				   const struct dby_w09_variant *ref, char *out)
 +{
@@ -173,6 +236,21 @@ index ed12417..340c948 100644
 + * 只按「页」分两轮、而不是每个变体各读一次：同一页读回来的串对所有变体
 + * 都有效，多读几轮只会让开机多花几百毫秒。
 + */
++/*
++ * 工程名是 10 个字母数字（W2599Z2700 / W259AX1100）。读到 0x00 或乱码说明
++ * 是页切错了或者 DDIC 没回包，不是「读通但不在表里」——这两种要分开报，
++ * 否则日志里看起来一样，定位时会误判成「遇到新型号屏」。
++ */
++static bool dby_w09_id_plausible(const char *id)
++{
++	int i;
++
++	for (i = 0; i < DBY_W09_PROJECT_ID_LEN; i++)
++		if (!isalnum((unsigned char)id[i]))
++			return false;
++	return true;
++}
++
 +static const struct dby_w09_variant *dby_w09_detect(struct panel_info *pinfo)
 +{
 +	const struct dby_w09_variant *groups[] = {
@@ -197,9 +275,27 @@ index ed12417..340c948 100644
 +
 +	for (g = 0; g < ARRAY_SIZE(groups); g++) {
 +		const struct dby_w09_variant *hit;
++		int ret;
 +
-+		if (dby_w09_read_project_id(pinfo, groups[g], id))
++		/*
++		 * 第一组之前唤醒一次即可：唤醒是面板级动作，切页才是分组级的。
++		 * 唤醒失败也继续读，让下面那条日志把真实错误码带出来。
++		 */
++		if (g == 0) {
++			ret = dby_w09_wake_for_id(pinfo);
++			if (ret)
++				dev_warn(pinfo->panel.dev,
++					 "panel: 唤醒屏失败（%d），仍尝试读工程名\n",
++					 ret);
++		}
++
++		ret = dby_w09_read_project_id(pinfo, groups[g], id);
++		if (ret) {
++			dev_warn(pinfo->panel.dev,
++				 "panel: 按 %s 的页面读工程名失败（%d）\n",
++				 groups[g]->name, ret);
 +			continue;
++		}
 +		hit = dby_w09_by_id(id);
 +		if (hit) {
 +			dev_info(pinfo->panel.dev,
@@ -207,6 +303,22 @@ index ed12417..340c948 100644
 +				 hit->name, id);
 +			return hit;
 +		}
++
++		if (!dby_w09_id_plausible(id)) {
++			dev_warn(pinfo->panel.dev,
++				 "panel: 按 %s 的页面没读到工程名（hex %*phN）\n",
++				 groups[g]->name, DBY_W09_PROJECT_ID_LEN, id);
++			continue;
++		}
++		/*
++		 * 读通了但不在表里。这一串就是那块屏的真实身份，必须打出来：
++		 * 只报「认不出」等于把唯一能用来补表的线索扔掉了，下一次遇到
++		 * 同一块屏还得从头猜。hex 是给不可打印字节留的后路 —— 页切错时
++		 * 读回的多半是一串乱码，字符串形式看不出来。
++		 */
++		dev_warn(pinfo->panel.dev,
++			 "panel: 按 %s 的页面读到 \"%s\"（hex %*phN），不在表里\n",
++			 groups[g]->name, id, DBY_W09_PROJECT_ID_LEN, id);
 +	}
 +
 +	dev_warn(pinfo->panel.dev, "panel: 认不出面板，用默认 %s\n",
@@ -217,7 +329,7 @@ index ed12417..340c948 100644
  static unsigned int dby_w09_current_refresh(struct panel_info *pinfo)
  {
  	struct drm_connector_state *state;
-@@ -1343,36 +1489,54 @@ static int dby_w09_set_refresh(struct panel_info *pinfo)
+@@ -1343,36 +1586,54 @@ static int dby_w09_set_refresh(struct panel_info *pinfo)
  
  static int dby_w09_init_sequence(struct panel_info *pinfo)
  {
@@ -282,6 +394,3 @@ index ed12417..340c948 100644
  			    MIPI_DSI_MSG_USE_LPM);
  }
  
--- 
-2.53.0
-

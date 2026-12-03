@@ -227,6 +227,10 @@ matepad-display refresh 60        # 封装好的切换
 | AFE | 用户态 `/vendor/lib64/libthp.so`（`aptouch_daemon`） | `novatek-n9z-afe.c` |
 | 上报 | `input_mt_wrapper` | 直接 input |
 
+上表的「我们」一列是内核内解算（`novatek-n9z`）的形态。2026-12-03 起默认路径
+反过来：触摸与手写笔都走原厂 THP（补丁 `0132` + `aptouch_daemon`，用户态见
+`dby-w09-services` 的 `thp/`），`novatek-n9z` 退为回退路径。
+
 **分辨率差 8 倍**：原厂 `ABS_MT_POSITION_X max 12799`（=1600×8）、`Y max 20479`
 （=2560×8）、tracking id 到 9（10 指）。我们的笔路径按 `raw/8` 换算，手指是整数像素
 （量化误差 0.06%，肉眼不可见，不追）。

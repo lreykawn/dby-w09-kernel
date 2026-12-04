@@ -96,7 +96,7 @@ CONFIG_DBY_THP=m。设备没有 /lib/modules，要让它在启动时自动可用
  drivers/misc/dby_thp/huawei_thp_core.c             | 7353 ++++++++++++++++++++
  drivers/misc/dby_thp/huawei_thp_log.c              |  265 +
  drivers/misc/dby_thp/huawei_thp_log.h              |   71 
- drivers/misc/dby_thp/huawei_thp_mt_wrapper.c       | 2134 ++++++
+ drivers/misc/dby_thp/huawei_thp_mt_wrapper.c       | 2147 ++++++
  drivers/misc/dby_thp/huawei_thp_mt_wrapper.h       |  292 +
  drivers/misc/dby_thp/huawei_tp_tui.h               |   62 
  drivers/misc/dby_thp/novatek_thp.c                 | 1480 ++++
@@ -11677,7 +11677,7 @@ new file mode 100644
 index 0000000..46d0e65
 --- /dev/null
 +++ b/drivers/misc/dby_thp/huawei_thp_mt_wrapper.c
-@@ -0,0 +1,2134 @@
+@@ -0,0 +1,2147 @@
 +/*
 + * Huawei Touchscreen Driver
 + *
@@ -12550,11 +12550,24 @@ index 0000000..46d0e65
 +
 +	thp_log_debug("%s:tool.tip_status:%d, tool_type:%d, tool_value:%d\n",
 +		__func__, tool.tip_status, tool_type, tool_value);
-+	input_report_abs(input, ABS_X, tool.x);
-+	input_report_abs(input, ABS_Y, tool.y);
++	/*
++	 * proximity out（tool_value == 0）这一帧，daemon 会把 tool.x/tool.y
++	 * 以及 tilt 一并清零，但帧仍带 SYN 下发。libinput 会把它当成一次
++	 * 坐标 (0,0) 的移动：
++	 *   1. 笔光标跳到屏幕左上角并停在那里；
++	 *   2. Clutter 把该 tablet 指针的 actor 拾成左上角顶栏按钮，
++	 *      于是笔每抬起一次，左上角就留下 hover。
++	 * 这类帧只表达「笔离开感应面」，不携带有效坐标，
++	 * 因此保持上一帧坐标不动，只上报离开状态与压力归零。
++	 */
++	if (tool_value != 0) {
++		input_report_abs(input, ABS_X, tool.x);
++		input_report_abs(input, ABS_Y, tool.y);
++		input_report_abs(input, ABS_TILT_X, tool.tilt_x);
++		input_report_abs(input, ABS_TILT_Y, tool.tilt_y);
++	}
++
 +	input_report_abs(input, ABS_PRESSURE, pressure);
-+	input_report_abs(input, ABS_TILT_X, tool.tilt_x);
-+	input_report_abs(input, ABS_TILT_Y, tool.tilt_y);
 +	input_report_key(input, BTN_TOUCH, tool.tip_status);
 +	input_report_key(input, tool_type, tool_value);
 +	input_sync(input);
